@@ -290,6 +290,7 @@ class TestFetchLitellmProxyCatalog(unittest.TestCase):
             headers={"Authorization": "Bearer sk-test"},
             timeout=5.0,
             follow_redirects=False,
+            https_for_public=True,
         )
 
     @patch("app.services.litellm.get_litellm_proxy_config", return_value=None)

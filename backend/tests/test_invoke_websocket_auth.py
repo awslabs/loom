@@ -39,7 +39,9 @@ def _user(groups: list[str]) -> UserInfo:
     return UserInfo(sub="u", username="u", groups=groups, scopes=derive_scopes(groups))
 
 
-class TestInvokeWebsocketRequiresAuth(unittest.TestCase):
+class _WebsocketCase(unittest.TestCase):
+    """Shared fixture: one agent tagged loom:group=demo, plus frame helpers."""
+
     def setUp(self) -> None:
         self.client = TestClient(app)
         # The handler builds its own SessionLocal rather than taking get_db, so
@@ -82,7 +84,7 @@ class TestInvokeWebsocketRequiresAuth(unittest.TestCase):
                 pass
         return received
 
-    def _frames_until(self, agent_id: int, message: dict, frame_type: str,
+    def _frames_until(self, agent_id: int, message: dict, frame_type: str | tuple[str, ...],
                       max_frames: int = 4) -> list[dict]:
         """Send one frame and read only until `frame_type` arrives.
 
@@ -96,12 +98,14 @@ class TestInvokeWebsocketRequiresAuth(unittest.TestCase):
                 for _ in range(max_frames):
                     frame = ws.receive_json()
                     received.append(frame)
-                    if frame.get("type") == frame_type:
+                    if frame.get("type") in (frame_type if isinstance(frame_type, tuple) else (frame_type,)):
                         break
             except (WebSocketDisconnect, RuntimeError):
                 pass
         return received
 
+
+class TestInvokeWebsocketRequiresAuth(_WebsocketCase):
     def test_unauthenticated_prompt_is_rejected_without_session_start(self) -> None:
         """No token, no IdP configured, bypass off: the socket must close."""
         frames = self._frames_until_close(self.agent_id, {"type": "prompt", "prompt": "hi"})
@@ -186,6 +190,96 @@ class TestInvokeWebsocketRequiresAuth(unittest.TestCase):
             mock_session.return_value.query.assert_not_called()
 
         self.assertFalse(any(f.get("type") == "session_start" for f in frames), frames)
+
+
+class TestInvokeWebsocketBindsCallerIdentity(_WebsocketCase):
+    """The socket must use the caller's identity, not values the client sends.
+
+    It used to take `actor_id` and `session_id` straight from the frame, while
+    HTTP invoke uses user.actor_id and refuses another user's session. A user
+    in the same group could resume a colleague's runtime session, and the
+    runtime filled per-user secret paths (loom/mcp/.../{actor_id}) with the
+    client's choice.
+    """
+
+    def tearDown(self) -> None:
+        from app.models.session import InvocationSession
+        self.db.query(InvocationSession).filter(InvocationSession.agent_id == self.agent_id).delete()
+        self.db.commit()
+        super().tearDown()
+
+    def _stored_session(self, session_id: str, owner: str) -> None:
+        from datetime import datetime
+        from app.models.session import InvocationSession
+        self.db.add(InvocationSession(
+            agent_id=self.agent_id, session_id=session_id, qualifier="DEFAULT",
+            status="complete", created_at=datetime.utcnow(), user_id=owner,
+        ))
+        self.db.commit()
+
+    def _patched_invoke(self):
+        calls: list[dict] = []
+
+        async def fake_invoke_agent_ws(**kwargs):
+            calls.append(kwargs)
+            yield {"type": "result", "content": "ok"}
+
+        return calls, patch("app.routers.invocations.invoke_agent_ws", side_effect=fake_invoke_agent_ws)
+
+    @patch("app.routers.invocations.authenticate_bearer_token")
+    def test_client_actor_id_is_ignored(self, mock_auth) -> None:
+        user = _user(["t-user", "g-users-demo"])
+        mock_auth.return_value = user
+        calls, invoke_patch = self._patched_invoke()
+        with invoke_patch:
+            self._frames_until(
+                self.agent_id,
+                {"type": "prompt", "prompt": "hi", "token": "valid", "actor_id": "cognito:victim-sub"},
+                "result",
+            )
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["actor_id"], user.actor_id)
+
+    @patch("app.routers.invocations.authenticate_bearer_token")
+    def test_colleagues_session_is_refused(self, mock_auth) -> None:
+        mock_auth.return_value = _user(["t-user", "g-users-demo"])  # username "u"
+        self._stored_session("bob-session", owner="bob")
+        calls, invoke_patch = self._patched_invoke()
+        with invoke_patch:
+            frames = self._frames_until(
+                self.agent_id,
+                {"type": "prompt", "prompt": "hi", "token": "valid", "session_id": "bob-session"},
+                ("error", "result"),
+            )
+        self.assertEqual(calls, [], "the colleague's session reached the runtime")
+        self.assertFalse(any(f.get("type") == "session_start" for f in frames), frames)
+
+    @patch("app.routers.invocations.authenticate_bearer_token")
+    def test_unknown_session_is_refused(self, mock_auth) -> None:
+        """A session id this socket didn't start and Loom never stored can't be
+        attributed to the caller, so it is refused rather than trusted."""
+        mock_auth.return_value = _user(["t-user", "g-users-demo"])
+        calls, invoke_patch = self._patched_invoke()
+        with invoke_patch:
+            self._frames_until(
+                self.agent_id,
+                {"type": "prompt", "prompt": "hi", "token": "valid", "session_id": "made-up"},
+                ("error", "result"),
+            )
+        self.assertEqual(calls, [])
+
+    @patch("app.routers.invocations.authenticate_bearer_token")
+    def test_own_stored_session_can_be_continued(self, mock_auth) -> None:
+        mock_auth.return_value = _user(["t-user", "g-users-demo"])
+        self._stored_session("u-session", owner="u")
+        calls, invoke_patch = self._patched_invoke()
+        with invoke_patch:
+            self._frames_until(
+                self.agent_id,
+                {"type": "prompt", "prompt": "hi", "token": "valid", "session_id": "u-session"},
+                "result",
+            )
+        self.assertEqual([c["session_id"] for c in calls], ["u-session"])
 
 
 if __name__ == "__main__":

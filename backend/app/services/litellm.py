@@ -97,7 +97,9 @@ def validate_proxy_base_url(url: str) -> None:
     Raises net_guard.SSRFBlockedError if the URL is not allowed.
     """
     check_proxy_base_url_shape(url)
-    net_guard.validate_connection_url(url)
+    # Every proxy call carries the master key, so plain http is refused unless
+    # the proxy is on a private (VPC-internal) address.
+    net_guard.validate_connection_url(url, https_for_public=True)
 
 
 def proxy_endpoint(base_url: str, path: str) -> str:
@@ -244,6 +246,7 @@ def vend_virtual_key(
             },
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         response.raise_for_status()
         data: dict[str, Any] = response.json()
@@ -279,6 +282,7 @@ def revoke_virtual_key(key_alias: str, db: Session, timeout: float = 10.0) -> No
             json={"key_aliases": [key_alias]},
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         if response.status_code == 404:
             # Expected on a first deploy — there's no prior key under this

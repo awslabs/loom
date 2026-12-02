@@ -318,7 +318,9 @@ def derive_log_group(runtime_id: str, qualifier: str) -> str:
     return f"/aws/bedrock-agentcore/runtimes/{runtime_id}-{qualifier}"
 
 
-def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_key: str, region: str) -> str:
+def _store_provider_api_key(
+    agent_id: int, agent_name: str, provider: str, api_key: str, region: str, group: str | None,
+) -> str:
     """Store a non-Bedrock provider's API key in Secrets Manager and return its ARN.
 
     The secret name is prefixed with the agent's name (not just its numeric
@@ -327,6 +329,11 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
     shared role (e.g. "loom-role-demo") read the secrets of any agent whose
     name starts with that same prefix. The trailing agent_id keeps the name
     unique across agents that share a prefix.
+
+    The name prefix alone isn't a group boundary: another group's agent named
+    "demo_x" falls under "loom-role-demo"'s wildcard. So the secret also
+    carries the agent's loom:group, and the role only reads secrets tagged
+    with its own group.
     """
     secret_name = f"loom/agents/{agent_name}-{agent_id}/llm-provider-api-key"
     return store_secret(
@@ -334,6 +341,7 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
         secret_value=api_key,
         region=region,
         description=f"LLM provider ({provider}) API key for Loom agent {agent_id}",
+        tags={"loom:group": group} if group else None,
     )
 
 
@@ -1905,7 +1913,7 @@ def _deploy_agent_background(
             allowed_ids = request.allowed_model_ids or [request.model_id]
             virtual_key = vend_virtual_key(agent.id, request.name, allowed_ids, db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region, agent.get_tags().get("loom:group"))
                 db.add(ConfigEntry(
                     agent_id=agent.id,
                     key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -1922,7 +1930,7 @@ def _deploy_agent_background(
                 ))
                 db.commit()
         elif provider != "bedrock" and request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region, agent.get_tags().get("loom:group"))
             db.add(ConfigEntry(
                 agent_id=agent.id,
                 key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -2563,6 +2571,10 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
     if request.memory_ids:
         memory_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(memory_records, user, resource_label="memory resource")
+        memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in memory_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -2591,10 +2603,6 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
             ).all(),
             user, resource_label="managed role",
         )
-        memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in memory_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     harness_vpc_subnet_ids: list[str] | None = None
@@ -4553,6 +4561,10 @@ def redeploy_harness_agent(
     if request.memory_ids:
         mem_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(mem_records, user, resource_label="memory resource")
+        update_memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in mem_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -4581,10 +4593,6 @@ def redeploy_harness_agent(
             ).all(),
             user, resource_label="managed role",
         )
-        update_memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in mem_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     update_vpc_subnet_ids: list[str] | None = None
@@ -5020,9 +5028,9 @@ def patch_agent(
             patched_base_url = get_agent_base_url(db) or ""
             virtual_key = vend_virtual_key(agent.id, agent.name, agent.get_allowed_model_ids(), db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region, agent.get_tags().get("loom:group"))
         elif request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region, agent.get_tags().get("loom:group"))
         if api_key_secret_arn:
             entry = next((e for e in agent.config_entries if e.key == "LLM_PROVIDER_API_KEY_SECRET_ARN"), None)
             if entry:

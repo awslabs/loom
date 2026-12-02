@@ -156,8 +156,21 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:secretsmanager:${pAgentCoreRegions}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/oauth2/loom-${pAgentName}-*"
                   - !Sub "arn:aws:secretsmanager:${pAgentCoreRegions}:${AWS::AccountId}:secret:bedrock-agentcore-identity!default/apikey/loom-${pAgentName}-*"
+              # Loom's own agent secrets (LLM provider API keys and LiteLLM
+              # virtual keys). The name prefix is not a group boundary: another
+              # group's agent named "${pAgentName}_x" matches it too. Loom tags
+              # each of these secrets with the agent's loom:group, so the role
+              # reads only those of its own group. Secrets written before
+              # 1.10.6 are untagged and need scripts/tag_agent_secrets.py
+              # before this condition is deployed.
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
                   - !Sub "arn:aws:secretsmanager:${pAgentCoreRegions}:${AWS::AccountId}:secret:loom/agents/${pAgentName}*"
                   - !Sub "arn:aws:secretsmanager:${pAgentCoreRegions}:${AWS::AccountId}:secret:loom/agents/harness_${pAgentName}*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/loom:group: !Ref pTagGroup
         - PolicyName: observability
           PolicyDocument:
             Version: "2012-10-17"

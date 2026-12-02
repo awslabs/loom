@@ -510,13 +510,23 @@ Resources:
                   - secretsmanager:PutSecretValue
                 Resource: !Sub "arn:aws:secretsmanager:*:${AWS::AccountId}:secret:bedrock-agentcore-identity!*"
               # Loom-managed secrets for MCP server API keys (admin and per-user).
+              # TagResource: agent secrets carry loom:group, which the agent
+              # execution role's policy (shared/iac/role.yaml) conditions on.
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
                   - secretsmanager:CreateSecret
                   - secretsmanager:DeleteSecret
                   - secretsmanager:PutSecretValue
+                  - secretsmanager:TagResource
                 Resource: !Sub "arn:aws:secretsmanager:*:${AWS::AccountId}:secret:loom/*"
+              # Finding an authorizer's linked user tokens to remove them when
+              # its discovery URL changes. ListSecrets returns metadata only
+              # and has no resource-level scoping.
+              - Effect: Allow
+                Action:
+                  - secretsmanager:ListSecrets
+                Resource: "*"
         - PolicyName: SecretsKmsPolicy
           PolicyDocument:
             Version: "2012-10-17"

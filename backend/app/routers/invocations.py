@@ -1960,6 +1960,18 @@ async def invoke_agent_websocket(
 
         region = agent.region or os.environ.get("AWS_REGION", "us-east-1")
 
+        # The runtime identity is the caller's, never a client-supplied value.
+        # The runtime keys memory and per-user secret paths
+        # (loom/mcp/.../{actor_id}) on it, so letting the client choose it let
+        # one user act as a colleague. The HTTP route already uses
+        # user.actor_id.
+        actor_id = user.actor_id
+        # Sessions this socket started. A client-supplied session_id must be
+        # one of these, or a stored session this caller may continue (same
+        # owner rule as HTTP invoke); otherwise a user could resume a
+        # colleague's runtime session and its context.
+        socket_sessions: set[str] = set()
+
         data = first_message
         while True:
             msg_type = data.get("type", "prompt")
@@ -1970,8 +1982,21 @@ async def invoke_agent_websocket(
 
             prompt = data.get("prompt", "")
             qualifier = data.get("qualifier", "DEFAULT")
-            session_id = data.get("session_id") or str(uuid.uuid4())
-            actor_id = data.get("actor_id", "loom-agent")
+            requested_session = data.get("session_id")
+            if requested_session and requested_session not in socket_sessions:
+                stored = db.query(InvocationSession).filter(
+                    InvocationSession.agent_id == agent.id,
+                    InvocationSession.session_id == requested_session,
+                ).first()
+                if stored is None or (stored.user_id and stored.user_id != user.username):
+                    await websocket.send_json({
+                        "type": "error",
+                        "content": "You cannot invoke in a session you did not start",
+                    })
+                    data = await websocket.receive_json()
+                    continue
+            session_id = requested_session or str(uuid.uuid4())
+            socket_sessions.add(session_id)
 
             # Resolve dynamic MCP servers for elicitation
             connector_ids = data.get("connector_ids")

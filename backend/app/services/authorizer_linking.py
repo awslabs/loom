@@ -28,14 +28,21 @@ def check_link_status(auth_id: int, user_sub: str, region: str) -> bool:
         return False
 
 
-def store_user_tokens(auth_id: int, user_sub: str, refresh_token: str, region: str) -> str:
-    payload = json.dumps({
+def store_user_tokens(
+    auth_id: int, user_sub: str, refresh_token: str, region: str, discovery_url: str | None = None,
+) -> str:
+    payload: dict[str, str] = {
         "refresh_token": refresh_token,
         "linked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    })
+    }
+    # The refresh token was issued by the IdP behind this discovery URL and is
+    # only ever sent back there. resolve_access_token refuses it once the
+    # authorizer points somewhere else.
+    if discovery_url:
+        payload["discovery_url"] = discovery_url
     return store_secret(
         name=_secret_name(auth_id, user_sub),
-        secret_value=payload,
+        secret_value=json.dumps(payload),
         region=region,
         description=f"User tokens for authorizer {auth_id}, user {user_sub}",
     )
@@ -44,6 +51,33 @@ def store_user_tokens(auth_id: int, user_sub: str, refresh_token: str, region: s
 def delete_user_tokens(auth_id: int, user_sub: str, region: str) -> None:
     delete_secret(_secret_name(auth_id, user_sub), region)
     _token_cache.pop((auth_id, user_sub), None)
+
+
+def purge_user_tokens(auth_id: int, region: str) -> int:
+    """Delete every user's linked tokens for an authorizer; return how many.
+
+    Called when the authorizer's discovery URL changes or it is deleted. Linked
+    refresh tokens are only valid at the IdP that issued them, and the new
+    discovery host becomes trusted the moment it is saved (it is itself a
+    configured authorizer), so the trusted-host check can't stop them being
+    sent to it. Users link again against the new IdP.
+    """
+    import boto3
+
+    prefix = f"loom/authorizers/{auth_id}/user-tokens/"
+    client = boto3.client("secretsmanager", region_name=region)
+    names: list[str] = []
+    for page in client.get_paginator("list_secrets").paginate(
+        Filters=[{"Key": "name", "Values": [prefix]}],
+    ):
+        # The name filter is a prefix match on word boundaries, so check the
+        # exact prefix rather than risk authorizer 1 matching authorizer 12.
+        names.extend(s["Name"] for s in page.get("SecretList", []) if s["Name"].startswith(prefix))
+    for name in names:
+        delete_secret(name, region)
+    for key in [k for k in _token_cache if k[0] == auth_id]:
+        _token_cache.pop(key, None)
+    return len(names)
 
 
 def resolve_access_token(
@@ -71,6 +105,14 @@ def resolve_access_token(
         refresh_token = payload["refresh_token"]
     except Exception as e:
         logger.warning("No linked token found for auth=%s user=%s: %s", auth_id, user_sub, e)
+        return None
+
+    linked_discovery = payload.get("discovery_url")
+    if linked_discovery and linked_discovery != discovery_url:
+        logger.warning(
+            "Refusing the linked token for auth=%s user=%s: it was issued under a different "
+            "discovery URL. The user has to link again.", auth_id, user_sub,
+        )
         return None
 
     try:

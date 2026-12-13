@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { checkOIDCCallback } from "@/lib/oidcCallback";
 
 export function OAuthLinkCallbackPage() {
   const [error, setError] = useState("");
@@ -15,8 +16,13 @@ export function OAuthLinkCallbackPage() {
       return;
     }
 
-    if (state && savedState && state !== savedState) {
-      setError("State mismatch — possible CSRF");
+    // Same rule as the sign-in callback: the code is only kept if it answers
+    // a link this tab started. A missing state on either side used to skip
+    // the comparison, so a crafted callback URL could plant an attacker's
+    // code and link the victim's session to the attacker's account.
+    const check = checkOIDCCallback(state, savedState, sessionStorage.getItem("loom_link_code_verifier"));
+    if (!check.ok) {
+      setError(`Linking rejected: ${check.reason}`);
       return;
     }
 

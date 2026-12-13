@@ -127,6 +127,42 @@ class TestRequestTimeGuard(unittest.TestCase):
         request = client.send.call_args.args[0]
         self.assertEqual((request.url.host, request.url.path), ("10.0.0.5", "/model/info"))
 
+    def test_master_key_never_goes_to_a_public_address_over_http(self, _setting) -> None:
+        """Plain http is for VPC-internal proxies only. All three calls carry
+        the master key, so none of them may send it in cleartext to a
+        globally routable address, including one the name resolves to later."""
+        with _env_proxy("http://litellm.example.com:4000"), _resolve_to("93.184.216.34"), \
+                _ClientFake(_ok({"key": "sk-virtual"})) as client:
+            self.assertIsNone(vend_virtual_key(1, "agent", ["gpt-4o"], MagicMock()))
+            revoke_virtual_key("loom-agent-1", MagicMock())
+            client.send.assert_not_called()
+        with patch("app.services.litellm.get_litellm_proxy_config",
+                   return_value=("http://litellm.example.com:4000", "sk-master")), \
+                _resolve_to("93.184.216.34"), _ClientFake(_ok({"data": []})) as client:
+            self.assertIsNone(_fetch_litellm_proxy_catalog())
+            client.send.assert_not_called()
+
+    def test_public_proxy_over_https_is_reached(self, _setting) -> None:
+        with _env_proxy("https://litellm.example.com"), _resolve_to("93.184.216.34"), \
+                _ClientFake(_ok({"key": "sk-virtual"})) as client:
+            self.assertEqual(vend_virtual_key(1, "agent", ["gpt-4o"], MagicMock()), "sk-virtual")
+        self.assertEqual(client.send.call_args.args[0].url.scheme, "https")
+
+
+class TestSaveTimeScheme(unittest.TestCase):
+    def test_http_to_public_address_is_refused_on_save(self) -> None:
+        from app.services.litellm import validate_proxy_base_url
+        with _resolve_to("93.184.216.34"), self.assertRaises(SSRFBlockedError):
+            validate_proxy_base_url("http://litellm.example.com:4000")
+
+    def test_http_to_private_and_https_to_public_are_accepted(self) -> None:
+        from app.services.litellm import validate_proxy_base_url
+        for url, ip in (("http://litellm.internal:4000", "10.0.0.5"),
+                        ("http://litellm.internal:4000", "100.64.0.10"),
+                        ("https://litellm.example.com", "93.184.216.34")):
+            with self.subTest(url=url, ip=ip), _resolve_to(ip):
+                validate_proxy_base_url(url)
+
 
 class TestPricingCatalogGuard(unittest.TestCase):
     """The pricing catalog is a public HTTPS document: strict guard."""

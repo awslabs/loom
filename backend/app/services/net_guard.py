@@ -153,8 +153,21 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     return next(iter(resolved_ips))
 
 
-def _validate_url(url: str, *, require_https: bool, allow_private: bool) -> tuple[urllib.parse.ParseResult, str]:
-    """Validate a URL's scheme and resolved address; return (parsed, pinned_ip)."""
+def _validate_url(
+    url: str,
+    *,
+    require_https: bool,
+    allow_private: bool,
+    https_for_public: bool = False,
+) -> tuple[urllib.parse.ParseResult, str]:
+    """Validate a URL's scheme and resolved address; return (parsed, pinned_ip).
+
+    ``https_for_public`` allows plain http only when the pinned address is not
+    globally routable (a VPC-internal target). It is checked against the
+    address the request will actually connect to, so a name that resolves
+    privately at save time and publicly later still can't carry a credential
+    over plain http to the internet.
+    """
     parsed = urllib.parse.urlparse(url)
     allowed_schemes = ("https",) if require_https else ("http", "https")
     if parsed.scheme not in allowed_schemes:
@@ -163,10 +176,15 @@ def _validate_url(url: str, *, require_https: bool, allow_private: bool) -> tupl
         raise SSRFBlockedError(f"URL has no hostname: {url!r}")
 
     validated_ip = _resolve_and_validate(parsed.hostname, allow_private=allow_private)
+    if https_for_public and parsed.scheme == "http" and ipaddress.ip_address(validated_ip).is_global:
+        raise SSRFBlockedError(
+            f"{parsed.hostname!r} resolves to public address {validated_ip}; plain http is only "
+            "allowed to private addresses"
+        )
     return parsed, validated_ip
 
 
-def validate_connection_url(url: str) -> None:
+def validate_connection_url(url: str, *, https_for_public: bool = False) -> None:
     """Check a connection-sink URL at the permissive level without fetching it.
 
     For validating a URL when it is saved, so a bad target is rejected up
@@ -178,7 +196,7 @@ def validate_connection_url(url: str) -> None:
 
     Raises SSRFBlockedError if the URL is not an allowed target.
     """
-    _validate_url(url, require_https=False, allow_private=True)
+    _validate_url(url, require_https=False, allow_private=True, https_for_public=https_for_public)
 
 
 def _build_pinned_request(
@@ -250,6 +268,7 @@ def _guarded_request(
     headers: dict[str, str] | None = None,
     timeout: float = 10,
     follow_redirects: bool = True,
+    https_for_public: bool = False,
 ) -> httpx.Response:
     """Permissive guarded request for MCP/A2A connection targets.
 
@@ -262,7 +281,9 @@ def _guarded_request(
     current_url = url
     with httpx.Client(timeout=timeout) as client:
         for _ in range(_MAX_REDIRECTS + 1):
-            parsed, validated_ip = _validate_url(current_url, require_https=False, allow_private=True)
+            parsed, validated_ip = _validate_url(
+                current_url, require_https=False, allow_private=True, https_for_public=https_for_public,
+            )
             request = _build_pinned_request(
                 method, parsed, validated_ip,
                 json=json,
@@ -284,13 +305,17 @@ def guarded_get(
     headers: dict[str, str] | None = None,
     timeout: float = 10,
     follow_redirects: bool = True,
+    https_for_public: bool = False,
 ) -> httpx.Response:
     """SSRF-guarded GET for MCP/A2A connection targets (private addresses allowed).
 
     Use for MCP server endpoint_url and A2A agent base_url calls — these
     legitimately reach VPC-internal addresses, unlike OAuth infrastructure.
     """
-    return _guarded_request("GET", url, headers=headers, timeout=timeout, follow_redirects=follow_redirects)
+    return _guarded_request(
+        "GET", url, headers=headers, timeout=timeout,
+        follow_redirects=follow_redirects, https_for_public=https_for_public,
+    )
 
 
 def guarded_post(
@@ -300,9 +325,13 @@ def guarded_post(
     headers: dict[str, str] | None = None,
     timeout: float = 10,
     follow_redirects: bool = True,
+    https_for_public: bool = False,
 ) -> httpx.Response:
     """SSRF-guarded POST for MCP/A2A connection targets (private addresses allowed)."""
-    return _guarded_request("POST", url, json=json, headers=headers, timeout=timeout, follow_redirects=follow_redirects)
+    return _guarded_request(
+        "POST", url, json=json, headers=headers, timeout=timeout,
+        follow_redirects=follow_redirects, https_for_public=https_for_public,
+    )
 
 
 def get_trusted_oauth_hosts() -> set[str]:

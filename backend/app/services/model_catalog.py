@@ -286,6 +286,7 @@ def _fetch_litellm_proxy_catalog(timeout: float = 5.0) -> dict[str, dict[str, An
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         response.raise_for_status()
         raw = response.json()

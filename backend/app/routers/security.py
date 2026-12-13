@@ -25,7 +25,7 @@ from app.models.managed_role import ManagedRole
 from app.models.authorizer_config import AuthorizerConfig
 from app.models.authorizer_credential import AuthorizerCredential
 from app.models.agent import Agent
-from app.routers.utils import check_resource_group_access, require_group_tag
+from app.routers.utils import check_resource_group_access, filter_visible_resources, require_group_tag
 from app.services.security import get_role_policy_details
 from app.services.secrets import store_secret, get_secret, delete_secret, put_secret_value
 
@@ -168,9 +168,11 @@ def create_role(request: CreateRoleRequest, user: UserInfo = Depends(require_sco
 
 @router.get("/roles")
 def list_roles(user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
-    """List managed roles. security:read returns all; agent:write returns group-filtered roles."""
+    """List managed roles. security:read is filtered to the caller's loom:group (super-admins see all); agent:write returns group-filtered roles."""
     if "security:read" in user.scopes:
-        roles = db.query(ManagedRole).order_by(ManagedRole.id).all()
+        from app.routers.utils import filter_visible_resources
+        all_roles = db.query(ManagedRole).order_by(ManagedRole.id).all()
+        roles = filter_visible_resources(all_roles, user, resource_label="role")
     elif "agent:write" in user.scopes:
         user_group = _get_user_group(user)
         all_roles = db.query(ManagedRole).order_by(ManagedRole.id).all()
@@ -356,10 +358,11 @@ def create_authorizer(request: CreateAuthorizerRequest, user: UserInfo = Depends
 
 @router.get("/authorizers")
 def list_authorizers(user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
-    """List all authorizer configurations. Requires security:read, agent:write, or agent:read."""
+    """List the authorizer configurations in the caller's groups. Requires security:read, agent:write, or agent:read."""
     if "security:read" not in user.scopes and "agent:write" not in user.scopes and "agent:read" not in user.scopes:
         raise HTTPException(status_code=403, detail="Missing required scope: security:read, agent:write, or agent:read")
     auths = db.query(AuthorizerConfig).order_by(AuthorizerConfig.id).all()
+    auths = filter_visible_resources(auths, user, resource_label="authorizer")
     return [a.to_dict() for a in auths]
 
 
@@ -373,6 +376,72 @@ def get_authorizer(auth_id: int, user: UserInfo = Depends(require_scopes("securi
     return auth.to_dict()
 
 
+def _credential_token_path(auth: AuthorizerConfig) -> tuple[str, str | None]:
+    """Where this authorizer's M2M credential secrets get sent to mint a token.
+
+    Mirrors the branch in get_credential_token: a Cognito pool in this account
+    when there is one, otherwise the token endpoint of the discovery document.
+    """
+    if auth.authorizer_type == "cognito" and auth.pool_id:
+        return ("cognito", auth.pool_id)
+    return ("discovery", auth.discovery_url)
+
+
+def _drop_linking_credentials(auth: AuthorizerConfig, request: "UpdateAuthorizerRequest") -> None:
+    """Keep user-linking credentials from following a discovery URL to a new host.
+
+    Linked users' refresh tokens and the user client secret are sent to the
+    token endpoint the discovery document names, and the new host is trusted
+    as soon as it is saved, so without this a security:write admin could
+    repoint the URL and collect them. Same rule as an IdP's issuer change:
+    users link again, and a user client secret has to be re-entered unless
+    the same request supplies the new one.
+    """
+    from app.services.authorizer_linking import purge_user_tokens
+
+    region = _get_region()
+    try:
+        purged = purge_user_tokens(auth.id, region)
+        if purged:
+            logger.warning(
+                "Removed %d linked user token(s) for authorizer %s: discovery_url changed. "
+                "Users must link again.", purged, auth.id,
+            )
+    except Exception as e:
+        # Tokens linked from 1.10.6 on are also bound to their discovery URL
+        # and refused after a change, so a failed purge leaves only older ones.
+        logger.warning("Failed to purge linked user tokens for authorizer %s: %s", auth.id, e)
+
+    if request.user_client_secret is None and auth.user_client_secret_arn:
+        delete_secret(auth.user_client_secret_arn, region)
+        auth.user_client_secret_arn = None
+        logger.warning(
+            "Cleared the user client secret for authorizer %s: discovery_url changed. Re-enter it.", auth.id,
+        )
+
+
+def _drop_m2m_credential_secrets(auth: AuthorizerConfig, db: Session) -> None:
+    """Clear credential secrets when where they are sent has changed.
+
+    Compared on the whole token path rather than the discovery URL alone, so
+    repointing discovery while the type is Cognito and then switching the type
+    can't carry the secrets across in two steps.
+    """
+    region = _get_region()
+    creds = db.query(AuthorizerCredential).filter(
+        AuthorizerCredential.authorizer_config_id == auth.id,
+        AuthorizerCredential.client_secret_arn.isnot(None),
+    ).all()
+    for cred in creds:
+        delete_secret(cred.client_secret_arn, region)
+        cred.client_secret_arn = None
+    if creds:
+        logger.warning(
+            "Cleared %d credential secret(s) for authorizer %s: its token endpoint changed. Re-enter them.",
+            len(creds), auth.id,
+        )
+
+
 @router.put("/authorizers/{auth_id}")
 def update_authorizer(
     auth_id: int, request: UpdateAuthorizerRequest, user: UserInfo = Depends(require_scopes("security:write")), db: Session = Depends(get_db)
@@ -382,6 +451,7 @@ def update_authorizer(
     if not auth:
         raise HTTPException(status_code=404, detail="Authorizer not found")
     check_resource_group_access(auth, user, resource_label="authorizer")
+    credential_path_before = _credential_token_path(auth)
 
     if request.name is not None and request.name != auth.name:
         _validate_authorizer_name(request.name)
@@ -395,6 +465,7 @@ def update_authorizer(
         auth.authorizer_type = request.authorizer_type
     if request.pool_id is not None:
         auth.pool_id = request.pool_id
+    discovery_changed = request.discovery_url is not None and request.discovery_url != auth.discovery_url
     if request.discovery_url is not None:
         auth.discovery_url = request.discovery_url
     if request.allowed_audience is not None:
@@ -425,6 +496,11 @@ def update_authorizer(
             )
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Failed to store user client secret: {e}")
+
+    if discovery_changed:
+        _drop_linking_credentials(auth, request)
+    if _credential_token_path(auth) != credential_path_before:
+        _drop_m2m_credential_secrets(auth, db)
 
     db.commit()
     db.refresh(auth)
@@ -458,6 +534,11 @@ def delete_authorizer(auth_id: int, user: UserInfo = Depends(require_scopes("sec
         delete_secret(auth.client_secret_arn, region)
     if auth.user_client_secret_arn:
         delete_secret(auth.user_client_secret_arn, region)
+    try:
+        from app.services.authorizer_linking import purge_user_tokens
+        purge_user_tokens(auth.id, region)
+    except Exception as e:
+        logger.warning("Failed to purge linked user tokens for authorizer %s: %s", auth.id, e)
 
     db.delete(auth)
     db.commit()
@@ -701,7 +782,7 @@ def link_callback(auth_id: int, request: LinkCallbackRequest, user: UserInfo = D
     if not refresh_token:
         raise HTTPException(status_code=400, detail="No refresh token received; ensure offline_access scope is granted")
 
-    store_user_tokens(auth_id, user.sub, refresh_token, region)
+    store_user_tokens(auth_id, user.sub, refresh_token, region, discovery_url=auth.discovery_url)
     return {"linked": True}
 
 

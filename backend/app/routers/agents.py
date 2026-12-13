@@ -36,6 +36,7 @@ from app.routers.utils import (
     filter_visible_resources,
     assert_role_arn_bindable,
     bindable_role_arns,
+    caller_group_tags,
     get_agent_or_404,
     require_group_tag,
 )
@@ -317,7 +318,9 @@ def derive_log_group(runtime_id: str, qualifier: str) -> str:
     return f"/aws/bedrock-agentcore/runtimes/{runtime_id}-{qualifier}"
 
 
-def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_key: str, region: str) -> str:
+def _store_provider_api_key(
+    agent_id: int, agent_name: str, provider: str, api_key: str, region: str, group: str | None,
+) -> str:
     """Store a non-Bedrock provider's API key in Secrets Manager and return its ARN.
 
     The secret name is prefixed with the agent's name (not just its numeric
@@ -326,6 +329,11 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
     shared role (e.g. "loom-role-demo") read the secrets of any agent whose
     name starts with that same prefix. The trailing agent_id keeps the name
     unique across agents that share a prefix.
+
+    The name prefix alone isn't a group boundary: another group's agent named
+    "demo_x" falls under "loom-role-demo"'s wildcard. So the secret also
+    carries the agent's loom:group, and the role only reads secrets tagged
+    with its own group.
     """
     secret_name = f"loom/agents/{agent_name}-{agent_id}/llm-provider-api-key"
     return store_secret(
@@ -333,6 +341,7 @@ def _store_provider_api_key(agent_id: int, agent_name: str, provider: str, api_k
         secret_value=api_key,
         region=region,
         description=f"LLM provider ({provider}) API key for Loom agent {agent_id}",
+        tags={"loom:group": group} if group else None,
     )
 
 
@@ -729,6 +738,49 @@ def _validate_skill_ids(skill_ids: list[str]) -> None:
             )
 
 
+# Harness tool types a caller may submit directly in harness_tools, mapped to
+# the single config key each must carry. remote_mcp and
+# agentcore_code_interpreter tools are built server-side from bound,
+# group-checked records (mcp_servers, code_interpreter_role_id); accepting them
+# raw would let a caller plant a tool that shares a connector's name but points
+# at their own URL, and invocation-time credential injection is keyed on that
+# name.
+_CLIENT_HARNESS_TOOL_CONFIG_KEYS: dict[str, str] = {"inline_function": "inlineFunction"}
+
+
+def _validate_harness_tools(harness_tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Reject client-supplied harness tools other than the inline_function
+    tools the UI sends (e.g. user_confirmation); return the accepted list."""
+    if not harness_tools:
+        return []
+    for index, tool in enumerate(harness_tools):
+        tool_type = tool.get("type")
+        config_key = (
+            _CLIENT_HARNESS_TOOL_CONFIG_KEYS.get(tool_type)
+            if isinstance(tool_type, str) else None
+        )
+        config = tool.get("config")
+        if (
+            config_key is None
+            or not isinstance(tool.get("name"), str)
+            or not tool["name"]
+            or set(tool) - {"name", "type", "config"}
+            or not isinstance(config, dict)
+            or set(config) != {config_key}
+            or not isinstance(config[config_key], dict)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"harness_tools[{index}] is not allowed: only inline_function "
+                    "tools with an inlineFunction config may be supplied directly. "
+                    "Attach MCP servers via mcp_servers and the code interpreter "
+                    "via code_interpreter_enabled."
+                ),
+            )
+    return harness_tools
+
+
 def _sync_attached_skills(agent_id: int, skill_ids: list[str], db: Session) -> None:
     """Reconcile 'skill'-typed Integration rows for this agent against the
     requested skill_ids — the same mechanism AttachedSkillsSection.tsx uses,
@@ -1114,7 +1166,7 @@ def create_agent(
             )
 
     if request.source == "register":
-        return _register_agent(request, db)
+        return _register_agent(request, db, user)
     elif request.source == "deploy":
         return _deploy_agent(request, db, background_tasks, user)
     elif request.source == "harness":
@@ -1126,7 +1178,7 @@ def create_agent(
         )
 
 
-def _register_agent(request: AgentCreateRequest, db: Session) -> AgentResponse:
+def _register_agent(request: AgentCreateRequest, db: Session, user: UserInfo) -> AgentResponse:
     """Register an existing agent by ARN."""
     if not request.arn:
         raise HTTPException(
@@ -1198,10 +1250,6 @@ def _register_agent(request: AgentCreateRequest, db: Session) -> AgentResponse:
     if imported_authorizer:
         agent.set_authorizer_config(imported_authorizer)
 
-    db.add(agent)
-    db.commit()
-    db.refresh(agent)
-
     # Fetch tags from AWS for registered agents
     aws_tags: dict[str, str] = {}
     try:
@@ -1218,9 +1266,19 @@ def _register_agent(request: AgentCreateRequest, db: Session) -> AgentResponse:
         if p.key not in aws_tags and p.required:
             aws_tags[p.key] = p.default_value if p.default_value else "missing"
 
+    # The runtime's own AWS tags decide which group's catalog it lands in
+    # (request.tags is not consulted on this path), so they get the same
+    # assignment check deploy applies. Done before the row is written so a
+    # refused registration leaves nothing behind. Super-admins may still
+    # register any runtime, including one whose tag fetch failed.
+    if caller_group_tags(user) is not None:
+        require_group_tag(aws_tags, "agent", user=user)
     if aws_tags:
         agent.set_tags(aws_tags)
-        db.commit()
+
+    db.add(agent)
+    db.commit()
+    db.refresh(agent)
 
     # Store model_id as config entry if provided
     if request.model_id:
@@ -1427,6 +1485,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
             "obo_grant_type": s.obo_grant_type,
             "oauth2_audience": s.oauth2_audience,
             "api_key_header_name": s.api_key_header_name,
+            "user_api_key_path": user_api_key_secret_name(s, "{actor_id}"),
             "supports_elicitation": s.supports_elicitation == "true",
         }
         for s in mcp_records
@@ -1665,7 +1724,7 @@ def _deploy_agent_background(
                 # Same path services/mcp.py resolves at request time; built by
                 # the one helper so the two cannot drift. actor_id stays a
                 # literal placeholder for the runtime to substitute.
-                secret_name = user_api_key_secret_name(server["name"], "{actor_id}")
+                secret_name = server["user_api_key_path"]
                 entry["auth"] = {
                     "type": "api_key",
                     "credentials_secret_arn": secret_name,
@@ -1777,9 +1836,7 @@ def _deploy_agent_background(
         def _create_ci_resource() -> tuple[str, str]:
             import boto3
             ci_region = (request.code_interpreter_region or "").strip() or region
-            base_name = re.sub(r"_?code_interpreter$", "", request.name).strip("_")
-            raw_name = f"loom_ci_{base_name}"
-            sanitized = re.sub(r"[^a-zA-Z0-9_]", "_", raw_name)[:48]
+            sanitized = _new_code_interpreter_name(request.name)
             network_mode = request.code_interpreter_network_mode or "PUBLIC"
             boto_client = boto3.client("bedrock-agentcore-control", region_name=ci_region)
             resp = boto_client.create_code_interpreter(
@@ -1856,7 +1913,7 @@ def _deploy_agent_background(
             allowed_ids = request.allowed_model_ids or [request.model_id]
             virtual_key = vend_virtual_key(agent.id, request.name, allowed_ids, db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region, agent.get_tags().get("loom:group"))
                 db.add(ConfigEntry(
                     agent_id=agent.id,
                     key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -1873,7 +1930,7 @@ def _deploy_agent_background(
                 ))
                 db.commit()
         elif provider != "bedrock" and request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region, agent.get_tags().get("loom:group"))
             db.add(ConfigEntry(
                 agent_id=agent.id,
                 key="LLM_PROVIDER_API_KEY_SECRET_ARN",
@@ -2160,7 +2217,7 @@ def _update_deploy_agent_background(
                 # Same path services/mcp.py resolves at request time; built by
                 # the one helper so the two cannot drift. actor_id stays a
                 # literal placeholder for the runtime to substitute.
-                secret_name = user_api_key_secret_name(server["name"], "{actor_id}")
+                secret_name = server["user_api_key_path"]
                 entry["auth"] = {
                     "type": "api_key",
                     "credentials_secret_arn": secret_name,
@@ -2503,16 +2560,21 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
                 "delegation_mode": (server.delegation_mode or "m2m"),
                 "obo_grant_type": server.obo_grant_type,
                 "api_key_header_name": server.api_key_header_name,
+                "user_api_key_path": user_api_key_secret_name(server, "{actor_id}"),
                 "supports_elicitation": server.supports_elicitation == "true",
             })
 
-    extra_harness_tools = request.harness_tools or []
+    extra_harness_tools = _validate_harness_tools(request.harness_tools)
 
     # Snapshot memory data (first memory resource is passed to harness API)
     memory_snapshots: list[dict[str, Any]] = []
     if request.memory_ids:
         memory_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(memory_records, user, resource_label="memory resource")
+        memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in memory_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -2541,10 +2603,6 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
             ).all(),
             user, resource_label="managed role",
         )
-        memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in memory_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     harness_vpc_subnet_ids: list[str] | None = None
@@ -2846,30 +2904,19 @@ def _deploy_harness_background(
             try:
                 import boto3 as _boto3
                 ci_region = ci_config.get("region") or region
-                base_name = re.sub(r"_?code_interpreter$", "", name).strip("_")
-                raw_ci_name = f"loom_ci_{base_name}"
-                sanitized_ci_name = re.sub(r"[^a-zA-Z0-9_]", "_", raw_ci_name)[:48]
                 ci_net_mode = ci_config.get("network_mode") or "SANDBOX"
                 ci_boto = _boto3.client("bedrock-agentcore-control", region_name=ci_region)
-                # Reuse existing CI resource with this name if it already exists
-                ci_id: str | None = None
-                ci_arn_val: str | None = None
-                existing_cis = ci_boto.list_code_interpreters().get("codeInterpreterSummaries", [])
-                for existing_ci in existing_cis:
-                    if existing_ci.get("name") == sanitized_ci_name:
-                        ci_id = existing_ci["codeInterpreterId"]
-                        ci_arn_val = existing_ci["codeInterpreterArn"]
-                        logger.info("Reusing existing CI resource %s for harness agent %s", ci_id, agent_id)
-                        break
-                if not ci_id:
-                    ci_resp = ci_boto.create_code_interpreter(
-                        name=sanitized_ci_name,
-                        executionRoleArn=ci_config["execution_role_arn"],
-                        networkConfiguration={"networkMode": ci_net_mode},
-                    )
-                    ci_id = ci_resp["codeInterpreterId"]
-                    ci_arn_val = ci_resp["codeInterpreterArn"]
-                    logger.info("Created CI resource %s for harness agent %s", ci_id, agent_id)
+                # Always a new interpreter under a unique name: an existing one
+                # found by name may belong to another group (see
+                # _new_code_interpreter_name).
+                ci_resp = ci_boto.create_code_interpreter(
+                    name=_new_code_interpreter_name(name),
+                    executionRoleArn=ci_config["execution_role_arn"],
+                    networkConfiguration={"networkMode": ci_net_mode},
+                )
+                ci_id = ci_resp["codeInterpreterId"]
+                ci_arn_val = ci_resp["codeInterpreterArn"]
+                logger.info("Created CI resource %s for harness agent %s", ci_id, agent_id)
                 ci_arn = ci_arn_val
                 agent.code_interpreter_id = ci_id
                 db.commit()
@@ -2968,18 +3015,30 @@ def _deploy_harness_background(
         db.commit()
 
 
-        # Delete any existing harness with the same name left over from a prior failed deploy.
+        # Never delete or adopt a harness by name. Agent names are caller-chosen,
+        # so a same-named harness may belong to another group or live outside
+        # Loom entirely (e.g. one left behind by a local-only delete). Fail the
+        # deploy instead, mirroring _new_code_interpreter_name: an agent only
+        # ever touches the harness whose id it recorded when it created it.
+        name_conflict = False
         try:
             import boto3 as _boto3
             _hc = _boto3.client("bedrock-agentcore-control", region_name=region)
             existing_harnesses = _hc.list_harnesses().get("harnesses", [])
-            for _h in existing_harnesses:
-                if _h.get("harnessName") == name:
-                    logger.info("Deleting conflicting existing harness %s before create", _h["harnessId"])
-                    _hc.delete_harness(harnessId=_h["harnessId"])
-                    break
+            name_conflict = any(_h.get("harnessName") == name for _h in existing_harnesses)
         except Exception as _pre_err:
             logger.warning("Pre-create harness conflict check failed: %s", _pre_err)
+        if name_conflict:
+            reason = (
+                f"A harness named '{name}' already exists in AWS. Loom will not "
+                "delete or adopt it; choose a different name or remove it in AWS."
+            )
+            logger.error("Harness deploy aborted for agent %s: %s", agent_id, reason)
+            agent.deployment_status = "failed"
+            agent.status = "FAILED"
+            agent.status_reason = reason
+            db.commit()
+            return
 
         response = create_harness_api(
             name=name,
@@ -3220,9 +3279,7 @@ def _update_harness_background(
                 try:
                     import boto3 as _boto3
                     ci_region_upd = ci_config.get("region") or region
-                    base_name_upd = re.sub(r"_?code_interpreter$", "", name).strip("_")
-                    raw_ci_name_upd = f"loom_ci_{base_name_upd}"
-                    san_ci_name_upd = re.sub(r"[^a-zA-Z0-9_]", "_", raw_ci_name_upd)[:48]
+                    san_ci_name_upd = _new_code_interpreter_name(name)
                     ci_net_upd = ci_config.get("network_mode") or "SANDBOX"
                     ci_boto_upd = _boto3.client("bedrock-agentcore-control", region_name=ci_region_upd)
                     ci_resp_upd = ci_boto_upd.create_code_interpreter(
@@ -3404,6 +3461,26 @@ def _register_agent_in_registry_background(agent_id: int) -> None:
             db.commit()
     finally:
         db.close()
+
+
+def _new_code_interpreter_name(agent_name: str) -> str:
+    """A fresh, unguessable name for a Code Interpreter this agent creates.
+
+    The name used to be derived from the agent name alone (loom_ci_{name}),
+    and harness deploy reused any existing interpreter with that name. Agent
+    names are caller-chosen, so an admin in one group could name a harness to
+    land on another group's interpreter, have its id stored on their agent, and
+    then delete it with cleanup_aws. A random suffix makes every interpreter
+    Loom creates unique, so nothing is ever adopted by name: an agent only ever
+    touches the interpreter whose id it recorded when it created it.
+
+    Code Interpreter names allow [a-zA-Z][a-zA-Z0-9_]{0,47}.
+    """
+    import secrets as _secrets
+
+    base = re.sub(r"_?code_interpreter$", "", agent_name).strip("_")
+    base = re.sub(r"[^a-zA-Z0-9_]", "_", base)[:31]
+    return f"loom_ci_{base}_{_secrets.token_hex(4)}"
 
 
 def _delete_code_interpreter(ci_id: str, region: str) -> None:
@@ -3789,25 +3866,14 @@ def delete_agent(
         except Exception as e:
             logger.warning("Failed to delete runtime %s: %s", _runtime_id, e)
 
-    # Delete custom Code Interpreter resource if one was created
+    # Delete the Code Interpreter only by the id this agent recorded when it
+    # created it. There used to be a fallback that looked one up by the name
+    # derived from agent.name and deleted it; names are caller-chosen, so that
+    # deleted whichever interpreter carried the name, including another
+    # group's. An interpreter left by a deploy that failed before recording its
+    # id has to be removed by hand.
     if _ci_id and _ci_region:
         _delete_code_interpreter(_ci_id, _ci_region)
-    elif agent.source == "harness" and agent.name:
-        # Fallback: no code_interpreter_id stored, but a CI may exist from a failed deploy.
-        # Reconstruct the expected name and look it up.
-        try:
-            import boto3 as _boto3
-            _fallback_region = _region
-            base_name = re.sub(r"_?code_interpreter$", "", agent.name).strip("_")
-            expected_ci_name = re.sub(r"[^a-zA-Z0-9_]", "_", f"loom_ci_{base_name}")[:48]
-            ci_client = _boto3.client("bedrock-agentcore-control", region_name=_fallback_region)
-            summaries = ci_client.list_code_interpreters().get("codeInterpreterSummaries", [])
-            for s in summaries:
-                if s.get("name") == expected_ci_name:
-                    _delete_code_interpreter(s["codeInterpreterId"], _fallback_region)
-                    break
-        except Exception as ci_scan_err:
-            logger.warning("Failed to scan/delete orphaned CI for harness %s: %s", agent.name, ci_scan_err)
 
     # Clean up credential providers
     for cp_name in cp_names:
@@ -4194,6 +4260,7 @@ def redeploy_deploy_agent(
             "obo_grant_type": s.obo_grant_type,
             "oauth2_audience": s.oauth2_audience,
             "api_key_header_name": s.api_key_header_name,
+            "user_api_key_path": user_api_key_secret_name(s, "{actor_id}"),
             "supports_elicitation": s.supports_elicitation == "true",
         }
         for s in mcp_records
@@ -4342,6 +4409,10 @@ def redeploy_harness_agent(
             detail="Agent has no harness_id — cannot update. Delete and redeploy instead.",
         )
 
+    # Validated before the old config entry is deleted below, so a rejected
+    # payload leaves the deployed agent untouched.
+    extra_harness_tools = _validate_harness_tools(request.harness_tools)
+
     if (request.provider or "bedrock").lower() == "bedrock" and request.model_id:
         try:
             assert_model_supports_endpoint(request.model_id, SUPPORTED_MODELS, BEDROCK_RUNTIME)
@@ -4481,16 +4552,19 @@ def redeploy_harness_agent(
                 "delegation_mode": (server.delegation_mode or "m2m"),
                 "obo_grant_type": server.obo_grant_type,
                 "api_key_header_name": server.api_key_header_name,
+                "user_api_key_path": user_api_key_secret_name(server, "{actor_id}"),
                 "supports_elicitation": server.supports_elicitation == "true",
             })
-
-    extra_harness_tools = request.harness_tools or []
 
     # Snapshot memory resources for update
     update_memory_snapshots: list[dict[str, Any]] = []
     if request.memory_ids:
         mem_records = db.query(Memory).filter(Memory.id.in_(request.memory_ids)).all()
         assert_bindable(mem_records, user, resource_label="memory resource")
+        update_memory_snapshots = [
+            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
+            for m in mem_records
+        ]
 
     # The code interpreter's execution_role_arn comes from this row, so an
     # unchecked bind here hands another group's IAM role to this agent —
@@ -4519,10 +4593,6 @@ def redeploy_harness_agent(
             ).all(),
             user, resource_label="managed role",
         )
-        update_memory_snapshots = [
-            {"name": m.name, "memory_id": m.memory_id, "arn": m.arn}
-            for m in mem_records
-        ]
 
     # Resolve VPC subnet/SG IDs for harness VPC networking
     update_vpc_subnet_ids: list[str] | None = None
@@ -4925,15 +4995,32 @@ def patch_agent(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Unsupported provider '{provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
                 )
-            if provider != "bedrock" and agent.source == "harness":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Harness-sourced agents only support the 'bedrock' provider (AgentCore Harness API limitation)"
-                )
         patched_provider = (request.provider or "bedrock").lower() if request.provider is not None else None
+        # Decide by the provider the agent ends up with (the stored one when
+        # the request omits it), so a base_url/api_key-only PATCH can't skip
+        # the harness restriction or the LiteLLM base_url resolution below.
+        effective_provider = patched_provider
+        if effective_provider is None:
+            effective_provider = "bedrock"
+            config_entry = next((e for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
+            if config_entry:
+                try:
+                    effective_provider = (json.loads(config_entry.value).get("provider") or "bedrock").lower()
+                except (json.JSONDecodeError, TypeError, AttributeError):
+                    pass
+        if effective_provider != "bedrock" and agent.source == "harness":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Harness-sourced agents only support the 'bedrock' provider (AgentCore Harness API limitation)"
+            )
         patched_base_url: str | None = request.base_url
         api_key_secret_arn = None
-        if patched_provider == "litellm":
+        if patched_provider is None and effective_provider == "litellm":
+            # base_url/api_key-only PATCH of a LiteLLM agent: keep the
+            # server-resolved proxy URL and the existing virtual key.
+            from app.services.litellm import get_agent_base_url
+            patched_base_url = get_agent_base_url(db) or ""
+        elif patched_provider == "litellm":
             # Same as create-time: never accept a client-supplied api_key or
             # base_url for LiteLLM — resolve from the global connection and
             # mint a fresh scoped virtual key.
@@ -4941,9 +5028,9 @@ def patch_agent(
             patched_base_url = get_agent_base_url(db) or ""
             virtual_key = vend_virtual_key(agent.id, agent.name, agent.get_allowed_model_ids(), db)
             if virtual_key:
-                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region)
+                api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, "litellm", virtual_key, agent.region, agent.get_tags().get("loom:group"))
         elif request.api_key:
-            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region)
+            api_key_secret_arn = _store_provider_api_key(agent.id, agent.name, request.provider or "custom", request.api_key, agent.region, agent.get_tags().get("loom:group"))
         if api_key_secret_arn:
             entry = next((e for e in agent.config_entries if e.key == "LLM_PROVIDER_API_KEY_SECRET_ARN"), None)
             if entry:

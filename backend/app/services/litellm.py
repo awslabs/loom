@@ -97,7 +97,9 @@ def validate_proxy_base_url(url: str) -> None:
     Raises net_guard.SSRFBlockedError if the URL is not allowed.
     """
     check_proxy_base_url_shape(url)
-    net_guard.validate_connection_url(url)
+    # Every proxy call carries the master key, so plain http is refused unless
+    # the proxy is on a private (VPC-internal) address.
+    net_guard.validate_connection_url(url, https_for_public=True)
 
 
 def proxy_endpoint(base_url: str, path: str) -> str:
@@ -211,7 +213,17 @@ def vend_virtual_key(
     Returns the virtual key string on success, or None if the proxy isn't
     configured or the request fails — deploy should degrade gracefully
     rather than hard-fail when the LiteLLM proxy integration is optional.
+
+    An empty allowlist is refused (None, without touching the proxy):
+    LiteLLM treats ``models: []`` as "all models", so minting with it would
+    hand the agent an unscoped key.
     """
+    scoped_model_ids = [m for m in (allowed_model_ids or []) if isinstance(m, str) and m.strip()]
+    if not scoped_model_ids:
+        logger.warning(
+            "Refusing to vend LiteLLM virtual key for agent %s: empty model allowlist", agent_id
+        )
+        return None
     config = get_litellm_proxy_config(db)
     if config is None:
         logger.warning("Cannot vend LiteLLM virtual key for agent %s: no proxy configured", agent_id)
@@ -228,12 +240,13 @@ def vend_virtual_key(
             proxy_endpoint(base_url, "/key/generate"),
             headers={"Authorization": f"Bearer {master_key}"},
             json={
-                "models": allowed_model_ids,
+                "models": scoped_model_ids,
                 "key_alias": key_alias,
                 "metadata": {"loom_agent_id": agent_id, "loom_agent_name": agent_name},
             },
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         response.raise_for_status()
         data: dict[str, Any] = response.json()
@@ -269,6 +282,7 @@ def revoke_virtual_key(key_alias: str, db: Session, timeout: float = 10.0) -> No
             json={"key_aliases": [key_alias]},
             timeout=timeout,
             follow_redirects=False,
+            https_for_public=True,
         )
         if response.status_code == 404:
             # Expected on a first deploy — there's no prior key under this

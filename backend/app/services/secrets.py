@@ -49,7 +49,9 @@ def _kind(name: str) -> str:
     return "secret"
 
 
-def store_secret(name: str, secret_value: str, region: str, description: str = "") -> str:
+def store_secret(
+    name: str, secret_value: str, region: str, description: str = "", tags: dict[str, str] | None = None,
+) -> str:
     """
     Store a secret in AWS Secrets Manager.
 
@@ -58,6 +60,9 @@ def store_secret(name: str, secret_value: str, region: str, description: str = "
         secret_value: The secret string to store
         region: AWS region name
         description: Optional description for the secret
+        tags: Optional tags. Applied on create and also to an existing secret
+            being overwritten, so a secret created before a tag was required
+            picks it up on its next write.
 
     Returns:
         The ARN of the created secret
@@ -69,7 +74,7 @@ def store_secret(name: str, secret_value: str, region: str, description: str = "
     client = boto3.client("secretsmanager", region_name=region)
 
     try:
-        return _write_secret(client, name, secret_value, description)
+        return _write_secret(client, name, secret_value, description, tags)
     except Exception as e:
         # The request body carried the secret, and AWS validation errors can
         # echo an offending parameter back. Re-raise with the value scrubbed
@@ -107,13 +112,15 @@ def put_secret_value(secret_id: str, secret_value: str, region: str) -> str:
     return response["ARN"]
 
 
-def _write_secret(client, name: str, secret_value: str, description: str) -> str:
+def _write_secret(
+    client, name: str, secret_value: str, description: str, tags: dict[str, str] | None = None,
+) -> str:
+    tag_list = [{"Key": k, "Value": v} for k, v in (tags or {}).items()]
     try:
-        response = client.create_secret(
-            Name=name,
-            Description=description,
-            SecretString=secret_value,
-        )
+        create_args: dict[str, Any] = {"Name": name, "Description": description, "SecretString": secret_value}
+        if tag_list:
+            create_args["Tags"] = tag_list
+        response = client.create_secret(**create_args)
         arn = response["ARN"]
         logger.info("Created a %s secret", _kind(name))
         return arn
@@ -124,6 +131,8 @@ def _write_secret(client, name: str, secret_value: str, description: str) -> str
             SecretString=secret_value,
         )
         arn = response["ARN"]
+        if tag_list:
+            client.tag_resource(SecretId=name, Tags=tag_list)
         logger.info("Updated an existing %s secret", _kind(name))
         return arn
     except client.exceptions.InvalidRequestException as e:
@@ -135,6 +144,8 @@ def _write_secret(client, name: str, secret_value: str, description: str) -> str
                 SecretString=secret_value,
             )
             arn = response["ARN"]
+            if tag_list:
+                client.tag_resource(SecretId=name, Tags=tag_list)
             logger.info("Restored and updated a %s secret (was pending deletion)", _kind(name))
             return arn
         raise

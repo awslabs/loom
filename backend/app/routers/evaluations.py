@@ -39,11 +39,11 @@ from app.models.evaluation import (
 from app.models.invocation import Invocation
 from app.models.session import InvocationSession
 from app.routers.agents import derive_log_group
-from app.routers.utils import get_agent_or_404
+from app.routers.utils import assert_trace_session_readable, get_agent_or_404, readable_session_ids
 from app.services import evaluations as evals
 from app.services.agentcore import invoke_agent
 from app.services.cognito import get_cognito_token
-from app.services.otel import fetch_otel_events
+from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.secrets import get_secret
 from app.services.usage_limits import check_usage_limits, resolve_effective_model_id
 from app.services.model_catalog import get_model_family
@@ -321,8 +321,15 @@ def get_evaluation_results(
     except BotoCoreError as exc:
         raise _aws_error(exc) from exc
 
+    traces = evals.group_by_trace(records)
+    # Every trace carries its session.id, and online configs score live
+    # sessions: a judge's explanation describes that user's conversation, so
+    # a non-admin sees only the traces of sessions they may read.
+    readable = readable_session_ids(agent, db, user)
+    if readable is not None:
+        traces = [t for t in traces if t["session_id"] in readable]
     return EvaluationResultsResponse(
-        results=[EvaluatedTrace(**r) for r in evals.group_by_trace(records)],
+        results=[EvaluatedTrace(**r) for r in traces],
         truncated=truncated,
     )
 
@@ -331,7 +338,9 @@ def get_evaluation_results(
 def get_evaluated_exchange(
     agent_id: int,
     trace_id: str,
-    user: UserInfo = Depends(require_scopes("agent:read")),
+    # session:read, not agent:read: this returns a conversation's prompt and
+    # answer, the same content the session readers return.
+    user: UserInfo = Depends(require_scopes("session:read")),
     db: Session = Depends(get_db),
 ) -> EvaluatedExchangeResponse:
     """The prompt and answer of an evaluated trace, from the runtime's OTEL logs."""
@@ -341,6 +350,10 @@ def get_evaluated_exchange(
     for log_group in sorted(_agent_target(agent).log_groups):
         events = fetch_otel_events(log_group=log_group, region=agent.region, filter_pattern=f'"{trace_id}"')
         if events:
+            # The session-owner rule, from the trace's own session.id: the
+            # group check alone returned another user's prompt and answer.
+            detail = parse_otel_trace_detail(events, trace_id) or {}
+            assert_trace_session_readable(agent, detail.get("session_id"), db, user)
             return EvaluatedExchangeResponse(**evals.extract_exchange(events))
     return EvaluatedExchangeResponse(prompt=None, answer=None)
 
@@ -370,6 +383,17 @@ def _get_test_case_or_404(agent_id: int, test_case_id: int, db: Session) -> Eval
     if not tc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Test case not found")
     return tc
+
+
+def _model_not_allowed(model_id: str | None, allowed_model_ids: list[str]) -> str | None:
+    """Why ``model_id`` may not be used to invoke the agent, or None if it may.
+
+    Same rule as the main invoke endpoint (``routers/invocations.py``): a
+    runtime model override must be one of the agent's allowed_model_ids
+    whenever the agent has any."""
+    if model_id and allowed_model_ids and model_id not in allowed_model_ids:
+        return f"Model '{model_id}' is not in this agent's allowed models: {allowed_model_ids}"
+    return None
 
 
 @router.get("/{agent_id}/evaluations/evaluators", response_model=List[EvaluatorInfo])
@@ -406,7 +430,9 @@ def create_test_case(
     db: Session = Depends(get_db),
 ) -> TestCaseResponse:
     """Save a new test case for this agent."""
-    get_agent_or_404(agent_id, db, user)
+    agent = get_agent_or_404(agent_id, db, user)
+    if (refused := _model_not_allowed(request.model_id, agent.get_allowed_model_ids())):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refused)
     tc = EvaluationTestCase(
         agent_id=agent_id,
         name=request.name.strip(),
@@ -432,7 +458,9 @@ def update_test_case(
     db: Session = Depends(get_db),
 ) -> TestCaseResponse:
     """Update a saved test case's prompt, expected response, or evaluators."""
-    get_agent_or_404(agent_id, db, user)
+    agent = get_agent_or_404(agent_id, db, user)
+    if (refused := _model_not_allowed(request.model_id, agent.get_allowed_model_ids())):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refused)
     tc = _get_test_case_or_404(agent_id, test_case_id, db)
     tc.name = request.name.strip()
     tc.prompt = request.prompt
@@ -559,8 +587,14 @@ def _evaluator_set(tc: EvaluationTestCase) -> tuple[str, ...]:
 
 
 def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: str | None,
-                 access_token: str | None) -> tuple[str | None, str | None]:
-    """Invoke the agent. Returns (response text, error)."""
+                 access_token: str | None, allowed_model_ids: list[str]) -> tuple[str | None, str | None]:
+    """Invoke the agent. Returns (response text, error).
+
+    Every test-case run invokes the agent through here, so the model override
+    a test case was saved with is checked against the agent's allowed models
+    at run time too: the allowed list may have narrowed since it was saved."""
+    if (refused := _model_not_allowed(model_id, allowed_model_ids)):
+        return None, refused
     try:
         chunks = list(invoke_agent(
             arn=arn, qualifier="DEFAULT", session_id=session_id, prompt=prompt, region=region,
@@ -750,7 +784,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
                        tcs[runs[run_id].test_case_id].model_id, prompt)
             for run_id, prompt in items if run_id in runs and runs[run_id].test_case_id in tcs
         ]
-        arn, region, agent_name = agent.arn, agent.region, agent.name
+        arn, region, agent_name, allowed_models = agent.arn, agent.region, agent.name, agent.get_allowed_model_ids()
         log_group = derive_log_group(agent.runtime_id, "DEFAULT")
         _warm_boto3_clients(region)
 
@@ -777,7 +811,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             work = allowed_work
             db.commit()
             invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, resolve_effective_model_id(agent, i.model_id),
-                                             access_token)
+                                             access_token, allowed_models)
                        for i in work if i.prompt is not None}
             rows = _existing_runs(db, work)
             live = []
@@ -939,7 +973,8 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
 
             run.status = "INVOKING"
             db.commit()
-            response, error = _invoke_text(agent.arn, agent.region, session_id, prompt, eff_model_id, access_token)
+            response, error = _invoke_text(agent.arn, agent.region, session_id, prompt, eff_model_id, access_token,
+                                           agent.get_allowed_model_ids())
             if stopped():
                 return
             db.refresh(run)

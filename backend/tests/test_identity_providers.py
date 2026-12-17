@@ -103,6 +103,18 @@ class TestOIDCDiscovery(unittest.TestCase):
         self.assertIn("Failed to fetch discovery document", str(ctx.exception))
 
     @patch("app.services.oidc.safe_get")
+    def test_fetch_discovery_error_omits_exception_text(self, mock_safe_get):
+        """The message reaches API callers, so it must not carry what the
+        exception said about the target (e.g. a resolved internal address)."""
+        from app.services.net_guard import SSRFBlockedError
+
+        mock_safe_get.side_effect = SSRFBlockedError("idp.internal resolves to 10.0.3.7")
+        with self.assertRaises(OIDCDiscoveryError) as ctx:
+            fetch_discovery("https://idp.internal")
+        self.assertNotIn("10.0.3.7", str(ctx.exception))
+        self.assertIn("not allowed by the outbound network policy", str(ctx.exception))
+
+    @patch("app.services.oidc.safe_get")
     def test_fetch_discovery_missing_fields(self, mock_safe_get):
         incomplete_doc = {"issuer": "https://idp.example.com"}
         mock_safe_get.return_value = _fake_response(incomplete_doc)

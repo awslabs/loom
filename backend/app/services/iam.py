@@ -50,7 +50,7 @@ def list_agentcore_roles(region: str) -> list[dict[str, Any]]:
                 principal = statement.get("Principal", {})
                 service = principal.get("Service", "")
                 services = [service] if isinstance(service, str) else service
-                if "bedrock-agentcore.amazonaws.com" in services:
+                if any(s == "bedrock-agentcore.amazonaws.com" for s in services):
                     roles.append({
                         "role_name": role["RoleName"],
                         "role_arn": role["Arn"],

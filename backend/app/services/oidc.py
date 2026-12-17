@@ -5,7 +5,9 @@ import urllib.parse
 import logging
 from typing import Any
 
-from app.services.net_guard import safe_get
+import httpx
+
+from app.services.net_guard import SSRFBlockedError, safe_get
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,19 @@ def require_https_endpoint(field: str, value: str) -> str:
     return value
 
 
+def _discovery_failure_reason(exc: BaseException) -> str:
+    """A caller-safe reason for a failed discovery fetch, without the exception text."""
+    if isinstance(exc, SSRFBlockedError):
+        return "the address is not allowed by the outbound network policy"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"the server returned HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "the request timed out"
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return "the response was not valid JSON"
+    return "the server could not be reached"
+
+
 def fetch_discovery(issuer_url: str) -> dict[str, Any]:
     """Fetch and parse the OIDC discovery document from an issuer.
 
@@ -59,7 +74,14 @@ def fetch_discovery(issuer_url: str) -> dict[str, Any]:
         resp.raise_for_status()
         doc = json.loads(resp.content.decode())
     except Exception as e:
-        raise OIDCDiscoveryError(f"Failed to fetch discovery document from {url}: {e}") from e
+        # The message reaches API callers (test-discovery, discover), so it
+        # names the kind of failure and nothing from the exception itself:
+        # str(e) of an SSRF block or connection error can describe what an
+        # internal address resolved to. The full error is logged.
+        logger.warning("OIDC discovery fetch from %s failed: %r", url, e)
+        raise OIDCDiscoveryError(
+            f"Failed to fetch discovery document from {url}: {_discovery_failure_reason(e)}"
+        ) from None
 
     required_fields = ["jwks_uri", "authorization_endpoint", "token_endpoint"]
     missing = [f for f in required_fields if not doc.get(f)]

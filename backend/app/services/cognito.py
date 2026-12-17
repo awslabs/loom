@@ -5,6 +5,7 @@ import logging
 from typing import Any
 
 from app.services.net_guard import safe_post
+from app.services.redaction import CallerSafeValueError
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ def _get_pool_domain(pool_id: str, region: str) -> str:
     response = client.describe_user_pool(UserPoolId=pool_id)
     domain = response["UserPool"].get("Domain", "")
     if not domain:
-        raise ValueError(f"No domain configured for Cognito pool {pool_id}")
+        raise CallerSafeValueError(f"No domain configured for Cognito pool {pool_id}")
 
     # If it's a custom domain, return as-is; otherwise construct the full domain
     custom_domain = response["UserPool"].get("CustomDomain")

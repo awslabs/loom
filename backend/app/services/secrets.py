@@ -4,6 +4,8 @@ import logging
 import time
 from typing import Any
 
+from app.services.redaction import CallerSafeError
+
 logger = logging.getLogger(__name__)
 
 # In-memory cache: secret_name -> (value, expiry_time)
@@ -69,7 +71,7 @@ def store_secret(
     """
     import boto3
 
-    from app.services.redaction import redacted_error
+    from app.services.redaction import public_error_message, redact, redacted_error
 
     client = boto3.client("secretsmanager", region_name=region)
 
@@ -86,13 +88,20 @@ def store_secret(
         # and a credential-shaped string in an error that gets logged costs a
         # scanner finding and a security review every time, for no diagnostic
         # gain. The AWS error code is what is actually useful here.
+        # The scrubbed exception text is logged here; the message the callers
+        # pass on to the API keeps only the AWS error code and message.
+        logger.warning("Secret write failed: %s", redacted_error(e, secret_value))
         raise SecretWriteError(
-            f"Could not write the secret: {redacted_error(e, secret_value)}"
+            f"Could not write the secret: {redact(public_error_message(e), secret_value)}"
         ) from None
 
 
-class SecretWriteError(RuntimeError):
-    """A secret could not be written. Message is scrubbed of the value."""
+class SecretWriteError(CallerSafeError, RuntimeError):
+    """A secret could not be written.
+
+    Caller-safe: the message is the AWS error code and message, scrubbed of
+    the value, or a generic reason. The full scrubbed error is logged.
+    """
 
 
 def put_secret_value(secret_id: str, secret_value: str, region: str) -> str:

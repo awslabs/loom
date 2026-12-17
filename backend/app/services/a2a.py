@@ -15,6 +15,7 @@ from app.services.net_guard import (
     safe_post,
 )
 from app.services.mcp import resolve_oauth2_client_secret
+from app.services.redaction import caller_error_detail, fetch_failure_reason
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +157,8 @@ def _fetch_salesforce_agent_card(base_url: str, headers: dict[str, str]) -> dict
     except httpx.TimeoutException as e:
         raise ValueError(f"Connection to {base_url} timed out after {A2A_REQUEST_TIMEOUT}s") from e
     except Exception as e:
-        raise ValueError(f"Failed to fetch Salesforce Agent Card from {url}: {e}") from e
+        logger.warning("Salesforce Agent Card fetch from %s failed: %r", url, e)
+        raise ValueError(f"Failed to fetch Salesforce Agent Card from {url}: {fetch_failure_reason(e)}") from None
 
 
 def fetch_agent_card(base_url: str, auth_headers: dict[str, str] | None = None) -> dict:
@@ -215,7 +217,8 @@ def fetch_agent_card(base_url: str, auth_headers: dict[str, str] | None = None) 
         except httpx.TimeoutException as e:
             raise ValueError(f"Connection to {base_url} timed out after {A2A_REQUEST_TIMEOUT}s") from e
         except Exception as e:
-            raise ValueError(f"Failed to fetch Agent Card from {url}: {e}") from e
+            logger.warning("Agent Card fetch from %s failed: %r", url, e)
+            raise ValueError(f"Failed to fetch Agent Card from {url}: {fetch_failure_reason(e)}") from None
     else:
         raise ValueError(
             "No Agent Card found — tried both /.well-known/agent.json and "
@@ -225,8 +228,8 @@ def fetch_agent_card(base_url: str, auth_headers: dict[str, str] | None = None) 
 
     try:
         card = resp.json()
-    except Exception as e:
-        raise ValueError(f"Agent Card response is not valid JSON: {e}") from e
+    except Exception:
+        raise ValueError("Agent Card response is not valid JSON") from None
 
     # Validate required fields
     for field in ("name", "description", "url", "version"):
@@ -298,4 +301,4 @@ def test_a2a_connection(agent: Any) -> dict:
     except ValueError as e:
         return {"success": False, "message": str(e)}
     except Exception as e:
-        return {"success": False, "message": f"Connection failed: {e}"}
+        return {"success": False, "message": caller_error_detail(e, "Connection failed", logger)}

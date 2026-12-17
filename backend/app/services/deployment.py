@@ -17,7 +17,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.services.redaction import CallerSafeError
+
 logger = logging.getLogger(__name__)
+
+
+class ArtifactBuildError(CallerSafeError, RuntimeError):
+    """The agent artifact's dependency install failed.
+
+    Caller-safe: the message is pip's own `ERROR:` lines (which name the
+    package and version that could not be installed), recorded in
+    `agents.status_reason` so the user can see why a deploy failed.
+    """
 
 _AGENTS_DIR = Path(__file__).resolve().parents[3] / "agents"
 AGENT_SOURCE_DIR = _AGENTS_DIR / "strands_agent"  # kept for existing imports/tests; strands is the default framework
@@ -169,7 +180,7 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
             # X==1.2.3" when a pin has no wheel for ARTIFACT_PLATFORMS) are the
             # only useful part of a failure; without them the deploy log just
             # says "returned non-zero exit status 1".
-            raise RuntimeError(
+            raise ArtifactBuildError(
                 f"Dependency install for the {agent_framework} agent artifact failed: "
                 f"{_pip_error_summary(exc.stderr)}"
             ) from exc

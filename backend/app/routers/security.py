@@ -28,6 +28,7 @@ from app.models.agent import Agent
 from app.routers.utils import check_resource_group_access, filter_visible_resources, require_group_tag
 from app.services.security import get_role_policy_details
 from app.services.secrets import store_secret, get_secret, delete_secret, put_secret_value
+from app.services.redaction import caller_error_detail
 
 logger = logging.getLogger(__name__)
 
@@ -350,7 +351,7 @@ def create_authorizer(request: CreateAuthorizerRequest, user: UserInfo = Depends
             )
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=502, detail=f"Failed to store client secret: {e}")
+        raise HTTPException(status_code=502, detail=caller_error_detail(e, "Failed to store client secret", logger))
     db.commit()
     db.refresh(auth)
     return auth.to_dict()
@@ -483,7 +484,7 @@ def update_authorizer(
                 f"Client secret for Loom authorizer {auth.id}",
             )
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to store client secret: {e}")
+            raise HTTPException(status_code=502, detail=caller_error_detail(e, "Failed to store client secret", logger))
     if request.user_client_id is not None:
         auth.user_client_id = request.user_client_id
     if request.user_redirect_uri is not None:
@@ -495,7 +496,7 @@ def update_authorizer(
                 f"User client secret for Loom authorizer {auth.id}",
             )
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to store user client secret: {e}")
+            raise HTTPException(status_code=502, detail=caller_error_detail(e, "Failed to store user client secret", logger))
 
     if discovery_changed:
         _drop_linking_credentials(auth, request)
@@ -573,7 +574,7 @@ def create_credential(auth_id: int, request: CreateCredentialRequest, user: User
                 description=f"Client secret for credential '{request.label}' on authorizer '{auth.name}'",
             )
         except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed to store client secret: {e}")
+            raise HTTPException(status_code=502, detail=caller_error_detail(e, "Failed to store client secret", logger))
 
     cred = AuthorizerCredential(
         authorizer_config_id=auth_id,
@@ -678,7 +679,7 @@ def get_credential_token(auth_id: int, cred_id: int, user: UserInfo = Depends(re
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Failed to get token: {e}")
+        raise HTTPException(status_code=502, detail=caller_error_detail(e, "Failed to get token", logger))
 
 
 # ---------------------------------------------------------------------------
@@ -776,7 +777,7 @@ def link_callback(auth_id: int, request: LinkCallbackRequest, user: UserInfo = D
             redirect_uri=request.redirect_uri,
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Token exchange failed: {e}")
+        raise HTTPException(status_code=502, detail=caller_error_detail(e, "Token exchange failed", logger))
 
     refresh_token = token_response.get("refresh_token")
     if not refresh_token:

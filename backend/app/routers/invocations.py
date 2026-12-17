@@ -36,7 +36,7 @@ from app.routers.utils import (
 )
 
 from app.services.agentcore import invoke_agent, invoke_agent_ws
-from app.services.redaction import public_error_message
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.harness import invoke_harness_stream
 from app.services.guardrails import (
     GuardrailError,
@@ -2144,7 +2144,7 @@ def get_agent_token(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to get token from Cognito: {str(e)}",
+            detail=caller_error_detail(e, "Failed to get token from Cognito", logger),
         )
 
 

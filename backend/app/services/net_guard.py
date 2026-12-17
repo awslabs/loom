@@ -39,6 +39,8 @@ import urllib.parse
 
 import httpx
 
+from app.services.redaction import CallerSafeError
+
 logger = logging.getLogger(__name__)
 
 # Maximum number of redirect hops guarded_get/guarded_post will follow,
@@ -46,8 +48,14 @@ logger = logging.getLogger(__name__)
 _MAX_REDIRECTS = 5
 
 
-class SSRFBlockedError(ValueError):
-    """Raised when a URL is blocked by outbound SSRF protections."""
+class SSRFBlockedError(CallerSafeError, ValueError):
+    """Raised when a URL is blocked by outbound SSRF protections.
+
+    The message reaches API callers (a URL an admin is configuring is refused
+    with it), so it names the host and the kind of refusal but never the
+    address the host resolved to: that would let anyone who can submit a URL
+    map internal DNS. The resolved address is logged instead.
+    """
 
 
 # "This network" — 0.0.0.0/8. Only 0.0.0.0 itself is `is_unspecified`, so the
@@ -140,7 +148,8 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     try:
         infos = socket.getaddrinfo(hostname, None)
     except socket.gaierror as e:
-        raise SSRFBlockedError(f"DNS resolution failed for {hostname!r}: {e}") from e
+        logger.info("SSRF guard: DNS resolution failed for %r: %s", hostname, e)
+        raise SSRFBlockedError(f"DNS resolution failed for {hostname!r}") from None
 
     resolved_ips = {info[4][0] for info in infos}
     if not resolved_ips:
@@ -150,7 +159,8 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     for ip_str in resolved_ips:
         ip = ipaddress.ip_address(ip_str)
         if is_disallowed(ip):
-            raise SSRFBlockedError(f"{hostname!r} resolves to disallowed address {ip_str}")
+            logger.warning("SSRF guard: %r resolves to disallowed address %s", hostname, ip_str)
+            raise SSRFBlockedError(f"{hostname!r} resolves to a disallowed address")
 
     return next(iter(resolved_ips))
 
@@ -179,8 +189,10 @@ def _validate_url(
 
     validated_ip = _resolve_and_validate(parsed.hostname, allow_private=allow_private)
     if https_for_public and parsed.scheme == "http" and ipaddress.ip_address(validated_ip).is_global:
+        logger.warning("SSRF guard: plain http to %r refused; it resolves to public address %s",
+                       parsed.hostname, validated_ip)
         raise SSRFBlockedError(
-            f"{parsed.hostname!r} resolves to public address {validated_ip}; plain http is only "
+            f"{parsed.hostname!r} resolves to a public address; plain http is only "
             "allowed to private addresses"
         )
     return parsed, validated_ip

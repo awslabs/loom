@@ -9,6 +9,7 @@ from typing import Any
 from app.services.secrets import store_secret, get_secret, delete_secret
 from app.services.net_guard import get_trusted_oauth_hosts, is_trusted_oauth_host, safe_post
 from app.services.oidc import fetch_discovery
+from app.services.redaction import CallerSafeValueError
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,7 @@ def resolve_access_token(
         token_url = disc["token_endpoint"]
 
         if not is_trusted_oauth_host(token_url, get_trusted_oauth_hosts()):
-            raise ValueError(
+            raise CallerSafeValueError(
                 f"Refusing to send refresh token to untrusted token endpoint {token_url!r} "
                 "(host is not a configured identity provider or authorizer)"
             )
@@ -167,7 +168,7 @@ def exchange_code_for_tokens(
     token_url = disc["token_endpoint"]
 
     if not is_trusted_oauth_host(token_url, get_trusted_oauth_hosts()):
-        raise ValueError(
+        raise CallerSafeValueError(
             f"Refusing to send authorization code to untrusted token endpoint {token_url!r} "
             "(host is not a configured identity provider or authorizer)"
         )

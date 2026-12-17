@@ -122,6 +122,20 @@ class TestOIDCDiscovery(unittest.TestCase):
             fetch_discovery("https://idp.example.com")
         self.assertIn("missing required fields", str(ctx.exception))
 
+    @patch("app.services.oidc.safe_get")
+    def test_fetch_discovery_rejects_a_document_that_is_not_an_object(self, mock_safe_get):
+        mock_safe_get.return_value = _fake_response(["not", "an", "object"])
+        with self.assertRaises(OIDCDiscoveryError) as ctx:
+            fetch_discovery("https://idp.example.com")
+        self.assertEqual(str(ctx.exception), "The discovery document is not a JSON object")
+
+    @patch("app.services.oidc.safe_get")
+    def test_fetch_discovery_rejects_a_non_string_endpoint(self, mock_safe_get):
+        mock_safe_get.return_value = _fake_response({**self.DISCOVERY_DOC, "jwks_uri": 42})
+        with self.assertRaises(OIDCDiscoveryError) as ctx:
+            fetch_discovery("https://idp.example.com")
+        self.assertIn("'jwks_uri' must be a string URL", str(ctx.exception))
+
 
 # ===================================================================
 # 2) Generic JWT Validation tests
@@ -467,6 +481,35 @@ class TestIdentityProviderCRUD(unittest.TestCase):
         resp = self.client.post("/api/settings/identity-providers", json=self._idp_payload(client_secret=None))
         self.assertEqual(resp.status_code, 422)
         self.assertIn("unreachable", resp.json()["detail"])
+
+    @patch("app.routers.identity_providers.fetch_discovery",
+           side_effect=AttributeError("'list' object has no attribute 'get' at /srv/loom/app/services/oidc.py"))
+    def test_unexpected_discovery_failure_does_not_echo_the_exception(self, mock_disc):
+        """create, update and refresh-discovery return the message to the
+        caller, so an unexpected error is described, not quoted."""
+        resp = self.client.post("/api/settings/identity-providers", json=self._idp_payload(client_secret=None))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()["detail"], "The discovery document is malformed")
+
+    @patch("app.services.oidc.safe_get")
+    def test_test_discovery_reports_a_malformed_document_instead_of_a_500(self, mock_safe_get):
+        mock_safe_get.return_value = _fake_response(["not", "an", "object"])
+        resp = self.client.post(
+            "/api/settings/identity-providers/test-discovery", json={"issuer_url": "https://idp.example.com"}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json(), {"status": "error", "detail": "The discovery document is not a JSON object"})
+
+    @patch("app.services.oidc.safe_get")
+    def test_test_discovery_error_omits_the_resolved_address(self, mock_safe_get):
+        from app.services.net_guard import SSRFBlockedError
+
+        mock_safe_get.side_effect = SSRFBlockedError("idp.internal resolves to 10.0.3.7")
+        resp = self.client.post(
+            "/api/settings/identity-providers/test-discovery", json={"issuer_url": "https://idp.internal"}
+        )
+        self.assertEqual(resp.json()["status"], "error")
+        self.assertNotIn("10.0.3.7", resp.json()["detail"])
 
     @patch("app.routers.identity_providers.delete_secret")
     @patch("app.routers.identity_providers.store_secret", return_value="arn:aws:secretsmanager:us-east-1:123456789012:secret:test")

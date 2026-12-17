@@ -11,6 +11,8 @@ import json
 import logging
 from typing import Any, AsyncGenerator, Generator
 
+from app.services.redaction import caller_error_detail
+
 logger = logging.getLogger(__name__)
 
 
@@ -323,5 +325,5 @@ async def invoke_agent_ws(
                     yield {"type": "structured", "content": data}
 
     except Exception as e:
-        logger.error("WebSocket invocation failed: %s", e)
-        yield {"type": "error", "content": str(e)}
+        # The router forwards this frame to the WebSocket client unchanged.
+        yield {"type": "error", "content": caller_error_detail(e, "Invocation failed", logger)}

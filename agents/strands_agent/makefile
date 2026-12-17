@@ -14,9 +14,10 @@ install:
 
 # requirements.txt is generated: edit requirements.in, then run this to
 # re-pin every dependency for the AgentCore Runtime build target
-# (linux/arm64, Python 3.13), the same target build_agent_artifact installs for.
+# (linux/arm64 manylinux_2_28, Python 3.13), the same target build_agent_artifact
+# installs for (deployment.ARTIFACT_PLATFORMS).
 lock:
-	uv pip compile requirements.in -o requirements.txt --python-version 3.13 --python-platform aarch64-manylinux2014 --only-binary :all:
+	uv pip compile requirements.in -o requirements.txt --python-version 3.13 --python-platform aarch64-manylinux_2_28 --only-binary :all:
 
 test:
 	source $(VENV_DIR)/bin/activate && python -m pytest $(TEST_DIR)/ -v

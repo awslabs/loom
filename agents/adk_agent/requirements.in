@@ -4,8 +4,12 @@ boto3>=1.43.2
 mcp>=1.0.0,<2.0.0
 opentelemetry-api>=1.25.0
 aws-opentelemetry-distro>=0.1.0
-# litellm >=1.93 publishes manylinux_2_28 wheels only. build_agent_artifact
-# installs for manylinux2014_aarch64 (the target AWS documents for AgentCore
-# direct code deploys) with --only-binary, so those releases can't install
-# and the artifact build fails. Keep this cap until the build target changes.
-litellm<1.93
+# Security floors for transitive dependencies: each is the first release that
+# clears the advisories open against it. Without them a re-lock or a
+# Dependabot edit can resolve below the fix (litellm 1.104-1.106.2 require
+# filelock<4, for example). Pillow >=12.3 and litellm >=1.93 publish
+# manylinux_2_28 aarch64 wheels only, so they install because
+# build_agent_artifact targets manylinux_2_28 (deployment.ARTIFACT_PLATFORMS).
+litellm>=1.100.4
+pillow>=13.0.0
+filelock>=4.3.0

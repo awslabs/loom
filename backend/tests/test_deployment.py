@@ -74,6 +74,22 @@ class TestPipErrorSurfacing(unittest.TestCase):
             build_agent_artifact("us-east-1")
         self.assertTrue(mock_run.call_args.kwargs["text"])
 
+    @patch("app.services.deployment.shutil.copytree")
+    @patch("app.services.deployment.subprocess.run")
+    @patch.dict(os.environ, {"LOOM_ARTIFACT_BUCKET": "my-bucket"})
+    def test_build_installs_for_manylinux_2_28_and_2014(self, mock_run: MagicMock, _copytree: MagicMock) -> None:
+        """pip matches --platform exactly, so dropping manylinux2014 would break
+        every package that publishes only that tag, and dropping manylinux_2_28
+        would put Pillow/litellm security releases out of reach again."""
+        import subprocess
+        mock_run.side_effect = subprocess.CalledProcessError(1, ["pip"], stderr="ERROR: stop\n")
+        with self.assertRaises(RuntimeError):
+            build_agent_artifact("us-east-1")
+        args = mock_run.call_args.args[0]
+        platforms = [args[i + 1] for i, arg in enumerate(args) if arg == "--platform"]
+        self.assertEqual(platforms, ["manylinux_2_28_aarch64", "manylinux2014_aarch64"])
+        self.assertIn("--only-binary=:all:", args)
+
 
 class TestCreateRuntime(unittest.TestCase):
     """Test cases for create_runtime function."""

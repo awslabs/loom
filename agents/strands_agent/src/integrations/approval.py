@@ -49,45 +49,27 @@ NON_INTERACTIVE_STATE_KEY = "loom_approvals_non_interactive"
 _CODE_INTERPRETER = "code_interpreter"
 
 
-def _snake(name: str) -> str:
-    out = []
-    for ch in name:
-        if ch.isupper() and out:
-            out.append("_")
-        out.append(ch.lower())
-    return "".join(out)
-
-
-def _match_names(tool_name: str, tool_input: Any = None) -> list[str]:
+def _match_names(tool_name: str) -> list[str]:
     """Every name a tool call answers to for policy matching.
 
-    Strands exposes the code interpreter as one tool, ``code_interpreter``,
-    with the operation in its input (``action.type``, e.g. ``executeCode``);
-    the ADK agent exposes one tool per operation
-    (``code_interpreter_execute_code``). A rule written against either naming
-    used to miss the other framework's calls. Both agents now match a call
-    against both spellings, so ``code_interpreter`` gates every operation and
-    ``code_interpreter_execute_code`` gates that operation, in either framework.
-    This only ever adds names, so it can only make a rule match more calls.
+    The code interpreter is exposed as one tool per operation
+    (``code_interpreter_execute_code``, ``code_interpreter_execute_command``,
+    ...), the same names the ADK agent uses. Each also answers to
+    ``code_interpreter``, so a rule naming ``code_interpreter`` gates every
+    operation and ``code_interpreter_execute_code`` gates just that one. This
+    only ever adds names, so it can only make a rule match more calls.
     """
-    names = [tool_name]
-    if tool_name == _CODE_INTERPRETER and isinstance(tool_input, dict):
-        payload = tool_input.get("code_interpreter_input", tool_input)
-        action = payload.get("action") if isinstance(payload, dict) else None
-        action_type = action.get("type") if isinstance(action, dict) else None
-        if isinstance(action_type, str) and action_type:
-            names.append(f"{_CODE_INTERPRETER}_{_snake(action_type)}")
-    elif tool_name.startswith(f"{_CODE_INTERPRETER}_"):
-        names.append(_CODE_INTERPRETER)
-    return names
+    if tool_name.startswith(f"{_CODE_INTERPRETER}_"):
+        return [tool_name, _CODE_INTERPRETER]
+    return [tool_name]
 
 
-def _matches_tool(tool_name: str, rules: list[str], tool_input: Any = None) -> bool:
+def _matches_tool(tool_name: str, rules: list[str]) -> bool:
     if not rules:
         return True
     return any(
         fnmatch.fnmatch(name, pattern)
-        for name in _match_names(tool_name, tool_input)
+        for name in _match_names(tool_name)
         for pattern in rules
     )
 
@@ -141,7 +123,7 @@ class ApprovalHook(HookProvider):
 
     def _check_approval(self, event: BeforeToolCallEvent) -> None:
         tool_name = event.tool_use["name"]
-        policy = self._find_matching_policy(tool_name, event.tool_use.get("input"))
+        policy = self._find_matching_policy(tool_name)
         if policy is None:
             return
 
@@ -186,7 +168,7 @@ class ApprovalHook(HookProvider):
         if approval.lower() == "t":
             event.agent.state.set(approval_key, "t")
 
-    def _find_matching_policy(self, tool_name: str, tool_input: Any = None) -> dict[str, Any] | None:
+    def _find_matching_policy(self, tool_name: str) -> dict[str, Any] | None:
         for policy in self.policies:
             if not policy.get("enabled", True):
                 continue
@@ -194,7 +176,7 @@ class ApprovalHook(HookProvider):
                 continue
             if not _matches_agent(policy, self.agent_tags):
                 continue
-            if _matches_tool(tool_name, policy.get("tool_match_rules", []), tool_input):
+            if _matches_tool(tool_name, policy.get("tool_match_rules", [])):
                 return policy
         return None
 

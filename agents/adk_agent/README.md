@@ -98,9 +98,9 @@ A2A agents are wrapped using ADK's native `RemoteA2aAgent` + `AgentTool` (`src/i
 
 ### Code Interpreter
 
-`src/integrations/code_interpreter.py` is a lean, ADK-native wrapper built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, avoiding a dependency on the Strands-coupled `strands-agents-tools` package. Exposes the same six tools as `strands_agent` (execute_code, execute_command, write_files, read_files, list_files, remove_files).
+`src/integrations/code_interpreter.py` is a lean, ADK-native wrapper built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, with no dependency on the Strands SDK. It exposes the same six `code_interpreter_*` tools as `strands_agent` (execute_code, execute_command, write_files, read_files, list_files, remove_files). When a call fails because its session has ended (900 seconds by default), it starts a new session, retries once, and adds a `note` to the result saying earlier variables and files are gone.
 
-The underlying `CodeInterpreter.invoke()` (used by `execute_code`, `execute_command`, `upload_files`, and raw `invoke()` calls) can return a response whose `"stream"` key is a raw `botocore.eventstream.EventStream` rather than a plain dict. ADK serializes tool results via Pydantic and cannot handle that type (`Unable to serialize unknown type: EventStream`). `AgentCoreCodeInterpreterTools._drain_response()` consumes the stream into a plain dict before returning, matching the behavior of Strands' own `AgentCoreCodeInterpreter._create_tool_result`.
+The underlying `CodeInterpreter.invoke()` (used by `execute_code`, `execute_command`, `upload_files`, and raw `invoke()` calls) can return a response whose `"stream"` key is a raw `botocore.eventstream.EventStream` rather than a plain dict. ADK serializes tool results via Pydantic and cannot handle that type (`Unable to serialize unknown type: EventStream`). `AgentCoreCodeInterpreterTools._drain_response()` consumes the stream into a plain dict before returning.
 
 ### Human-in-the-Loop / Approval Policies
 
@@ -109,7 +109,7 @@ ADK's HITL primitive (`ToolContext.request_confirmation()` + a `require_confirma
 - For tools built by this package, a per-tool-name predicate closure is attached via `FunctionTool(func, require_confirmation=predicate)`.
 - For framework-generated tools (MCP), `apply_confirmation_to_tools()` monkey-patches `check_require_confirmation` directly onto each resolved tool instance, since MCP tool names aren't known until the remote server is queried.
 - `ApprovalPlugin` (registered first in the plugin list) enforces the same policies in `before_tool_callback` for **every** tool call, whatever the tool's class. This is the actual enforcement point: `AgentTool` (how A2A agents are attached) never consulted `check_require_confirmation` itself, so the guarantee can't depend on which ADK version an artifact resolves.
-- Policy rules match each `code_interpreter_*` tool under its own name and under `code_interpreter`, the name Strands uses for its single code interpreter tool, so one rule gates both frameworks.
+- Policy rules match each `code_interpreter_*` tool under its own name and under `code_interpreter`, as the Strands agent does, so one rule gates all six tools in both frameworks.
 
 Approval decisions resume via a synthetic `adk_request_confirmation` FunctionCall in session history, translated in `handler.py` to/from Loom's existing `interruptResponse` wire contract — callers see no difference from `strands_agent`.
 

@@ -22,6 +22,8 @@ strands_agent/
 │   │   ├── __init__.py
 │   │   ├── mcp_client.py   # MCP tool client vending
 │   │   ├── a2a_client.py   # A2A agent client vending
+│   │   ├── approval.py     # Human-in-the-loop approval hook
+│   │   ├── code_interpreter.py  # AgentCore Code Interpreter tools
 │   │   └── memory.py       # AgentCore Memory hooks
 │   └── telemetry.py        # OTEL instrumentation setup
 ├── tests/
@@ -221,10 +223,15 @@ When enabled, the agent gains access to a sandboxed Code Interpreter tool powere
 - `identifier` (string, optional) — Custom code interpreter identifier. When set, the agent uses the specified customer-owned Code Interpreter resource instead of the default system interpreter (`aws.codeinterpreter.v1`). The backend populates this automatically when a custom CI resource is created during deployment.
 
 **How it works:**
-1. The `AgentCoreCodeInterpreter` tool from `strands-agents-tools` is registered in the agent's tool list.
-2. The agent can invoke the tool to execute code, read/write files, and run shell commands within the sandbox.
-3. Sessions are managed automatically — no manual lifecycle management required.
-4. Code execution failures (syntax errors, exceptions) are returned as structured errors without crashing the agent.
+1. `src/integrations/code_interpreter.py` registers six tools, built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`: `code_interpreter_execute_code`, `code_interpreter_execute_command`, `code_interpreter_write_files`, `code_interpreter_read_files`, `code_interpreter_list_files` and `code_interpreter_remove_files`. The names, parameters and descriptions match the ADK agent's (a test checks this).
+2. The agent can invoke the tools to execute code, read/write files, and run shell commands within the sandbox.
+3. Sessions are managed automatically. Each container starts one session on first use (or at cold start, via `prewarm()`) and reuses it across invocations, so variables and files persist between turns.
+4. Sessions end after 900 seconds by default. If a call fails because its session has ended, the agent starts a new session, retries the call once, and adds a note to the result telling the model that earlier variables and files are gone.
+5. Code execution failures (syntax errors, exceptions) are returned as structured errors without crashing the agent.
+
+**Approval policies:** a rule naming `code_interpreter` gates all six tools. A rule can also name one operation, such as `code_interpreter_execute_command`.
+
+This module replaces the `AgentCoreCodeInterpreter` tool from `strands-agents-tools`, which Loom no longer depends on. The package's 0.9.0 release removed that tool, and its suggested replacement runs model-written code in the agent's own process rather than an isolated AgentCore session.
 
 **Custom Code Interpreter resource:** When a CI execution role is configured in the deployment form, the backend creates a custom `bedrock-agentcore-control` Code Interpreter resource and stores its ID in `agents.code_interpreter_id`. The resource identifier is then injected into `AGENT_CONFIG_JSON` as `integrations.code_interpreter.identifier` before the runtime is deployed.
 

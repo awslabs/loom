@@ -676,7 +676,7 @@ class TestLoomCannotWriteResourcePolicies(unittest.TestCase):
         task_roles = [
             r for r in resources.values()
             if r.get("Type") == "AWS::IAM::Role"
-            and "ecs-tasks.amazonaws.com" in _trusted_services(r)
+            and any(service == "ecs-tasks.amazonaws.com" for service in _trusted_services(r))
             and any("bedrock-agentcore:*" in str(p) for p in r["Properties"].get("Policies", []))
         ]
         self.assertTrue(task_roles, "no ECS task role granting bedrock-agentcore:* found in ecs.yaml")

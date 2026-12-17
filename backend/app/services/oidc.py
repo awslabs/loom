@@ -5,15 +5,18 @@ import urllib.parse
 import logging
 from typing import Any
 
-import httpx
-
-from app.services.net_guard import SSRFBlockedError, safe_get
+from app.services.net_guard import safe_get
+from app.services.redaction import CallerSafeError, fetch_failure_reason
 
 logger = logging.getLogger(__name__)
 
 
-class OIDCDiscoveryError(Exception):
-    """Raised when OIDC discovery fails."""
+class OIDCDiscoveryError(CallerSafeError):
+    """Raised when OIDC discovery fails.
+
+    Caller-safe: every message names the URL or fields the caller supplied and
+    a fixed reason, never another exception's text.
+    """
 
 
 def require_https_endpoint(field: str, value: str) -> str:
@@ -31,26 +34,15 @@ def require_https_endpoint(field: str, value: str) -> str:
     Scheme-checked here at persist time *and* again before the SPA navigates,
     because rows written before this check existed are still in the database.
     """
-    parsed = urllib.parse.urlparse(value or "")
+    if not isinstance(value, str):
+        raise OIDCDiscoveryError(f"Discovery document field {field!r} must be a string URL")
+    parsed = urllib.parse.urlparse(value)
     if parsed.scheme != "https" or not parsed.netloc:
         raise OIDCDiscoveryError(
             f"Discovery document field {field!r} must be an absolute https:// URL, got "
             f"{(parsed.scheme or 'no scheme')!r}"
         )
     return value
-
-
-def _discovery_failure_reason(exc: BaseException) -> str:
-    """A caller-safe reason for a failed discovery fetch, without the exception text."""
-    if isinstance(exc, SSRFBlockedError):
-        return "the address is not allowed by the outbound network policy"
-    if isinstance(exc, httpx.HTTPStatusError):
-        return f"the server returned HTTP {exc.response.status_code}"
-    if isinstance(exc, httpx.TimeoutException):
-        return "the request timed out"
-    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
-        return "the response was not valid JSON"
-    return "the server could not be reached"
 
 
 def fetch_discovery(issuer_url: str) -> dict[str, Any]:
@@ -80,8 +72,11 @@ def fetch_discovery(issuer_url: str) -> dict[str, Any]:
         # internal address resolved to. The full error is logged.
         logger.warning("OIDC discovery fetch from %s failed: %r", url, e)
         raise OIDCDiscoveryError(
-            f"Failed to fetch discovery document from {url}: {_discovery_failure_reason(e)}"
+            f"Failed to fetch discovery document from {url}: {fetch_failure_reason(e)}"
         ) from None
+
+    if not isinstance(doc, dict):
+        raise OIDCDiscoveryError("The discovery document is not a JSON object")
 
     required_fields = ["jwks_uri", "authorization_endpoint", "token_endpoint"]
     missing = [f for f in required_fields if not doc.get(f)]

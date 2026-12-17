@@ -246,6 +246,35 @@ class TestLogsRouter(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertIn("Failed to retrieve logs", response.json()["detail"])
 
+    @patch("app.routers.logs.get_stream_log_events")
+    @patch("app.routers.logs.list_log_streams")
+    def test_get_logs_error_does_not_echo_the_exception(self, mock_list_streams, mock_get_stream_logs):
+        """A non-AWS failure's text (here, an internal endpoint) stays in the server log."""
+        mock_list_streams.return_value = [{"name": "stream-1", "last_event_time": 0}]
+        mock_get_stream_logs.side_effect = Exception("could not connect to vpce-0abc.logs.internal")
+
+        response = self.client.get(f"/api/agents/{self.agent.id}/logs")
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("vpce-0abc", response.json()["detail"])
+        self.assertIn("reference", response.json()["detail"])
+
+    @patch("app.routers.logs.get_stream_log_events")
+    @patch("app.routers.logs.list_log_streams")
+    def test_get_logs_aws_error_keeps_code_and_message(self, mock_list_streams, mock_get_stream_logs):
+        from botocore.exceptions import ClientError
+
+        mock_list_streams.return_value = [{"name": "stream-1", "last_event_time": 0}]
+        mock_get_stream_logs.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "not authorized to logs:GetLogEvents"}},
+            "GetLogEvents",
+        )
+        response = self.client.get(f"/api/agents/{self.agent.id}/logs")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            response.json()["detail"],
+            "Failed to retrieve logs: AccessDeniedException: not authorized to logs:GetLogEvents",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

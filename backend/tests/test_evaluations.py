@@ -1256,7 +1256,10 @@ class TestEvaluationTestCases(unittest.TestCase):
         # The agent is invoked in the background now, so a failure there
         # can't 502 the (already-sent) /run response — it just means the run
         # ends up ERROR, readable back via last-run.
-        mock_invoke.side_effect = Exception("runtime unreachable")
+        from botocore.exceptions import ClientError
+        mock_invoke.side_effect = ClientError(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "runtime unreachable"}}, "InvokeAgentRuntime"
+        )
         created = self._create_test_case()
         resp = self.client.post(f"/api/agents/{self.agent.id}/evaluations/test-cases/{created['id']}/run")
         self.assertEqual(resp.status_code, 200, resp.text)
@@ -1918,13 +1921,17 @@ class TestExecuteRun(unittest.TestCase):
 
     @patch("app.routers.evaluations.invoke_agent")
     def test_invoke_failure_ends_as_error_without_waiting_for_spans(self, mock_invoke):
-        mock_invoke.side_effect = Exception("runtime unreachable")
+        # Not an AWS error, so its text (which could name an internal host)
+        # is replaced by a reference to the server log.
+        mock_invoke.side_effect = Exception("runtime unreachable at 10.0.3.7")
         from app.routers.evaluations import _execute_run
         _execute_run(self.run.id, self.tc.id, self.agent.id, "s1", "say hi", None, None, ADMIN)
         self.session.expire_all()
         updated = self.session.query(EvaluationRun).filter_by(id=self.run.id).first()
         self.assertEqual(updated.status, "ERROR")
-        self.assertIn("runtime unreachable", updated.get_errors()[0])
+        error = updated.get_errors()[0]
+        self.assertTrue(error.startswith("Failed to invoke agent: internal error (reference "), error)
+        self.assertNotIn("10.0.3.7", error)
 
     @patch("app.routers.evaluations.evals.run_on_demand_evaluation")
     @patch("app.routers.evaluations.evals.wait_for_session_spans")

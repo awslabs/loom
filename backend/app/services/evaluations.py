@@ -37,6 +37,8 @@ from uuid import uuid4
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
+from app.services.redaction import caller_error_detail
+
 logger = logging.getLogger(__name__)
 
 RESULT_EVENT_NAME = "gen_ai.evaluation.result"
@@ -1076,8 +1078,9 @@ def run_batch_evaluation(evaluator_ids: list[str], sessions: list[BatchSession],
                 return failed(f"Batch evaluation {job_id} was still {status} after {int(job_timeout_s)}s.")
             records = _read_job_records(detail, region) if status != "STOPPED" else []
         except (ClientError, BotoCoreError) as exc:
-            return failed(f"Reading batch evaluation {job_id} failed: {exc}" if job_id
-                          else f"StartBatchEvaluation failed: {exc}")
+            return failed(caller_error_detail(
+                exc, f"Reading batch evaluation {job_id} failed" if job_id else "StartBatchEvaluation failed", logger,
+            ))
 
         by_session: dict[str, tuple[dict[str, list[dict[str, Any]]], list[str]]] = {i: ({}, []) for i in ids}
         for rec in records:

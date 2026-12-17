@@ -67,6 +67,25 @@ class TestSafeGetPost(unittest.TestCase):
             with self.assertRaises(SSRFBlockedError):
                 safe_get("https://evil.example.com/.well-known/openid-configuration")
 
+    def test_block_message_does_not_name_the_resolved_address(self) -> None:
+        """The message reaches API callers (an admin configuring a URL is
+        refused with it), so it must not reveal what a name resolves to
+        inside the network. The address goes to the server log instead."""
+        with patch("socket.getaddrinfo") as mock_resolve:
+            mock_resolve.return_value = [(socket.AF_INET, None, None, None, ("10.1.2.3", 443))]
+            with self.assertLogs("app.services.net_guard", level="WARNING") as logs:
+                with self.assertRaises(SSRFBlockedError) as ctx:
+                    safe_get("https://evil.example.com/.well-known/openid-configuration")
+        self.assertNotIn("10.1.2.3", str(ctx.exception))
+        self.assertIn("'evil.example.com' resolves to a disallowed address", str(ctx.exception))
+        self.assertIn("10.1.2.3", "\n".join(logs.output))
+
+    def test_dns_failure_message_omits_the_resolver_error(self) -> None:
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror(8, "nodename nor servname provided")):
+            with self.assertRaises(SSRFBlockedError) as ctx:
+                safe_get("https://nowhere.example.com/")
+        self.assertEqual(str(ctx.exception), "DNS resolution failed for 'nowhere.example.com'")
+
     def test_rejects_dns_resolution_failure(self) -> None:
         with patch("socket.getaddrinfo", side_effect=socket.gaierror("nope")):
             with self.assertRaises(SSRFBlockedError):

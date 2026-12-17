@@ -82,6 +82,7 @@ from app.services.harness import (
     delete_harness as delete_harness_api,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.guardrails import (
     GuardrailError,
     GuardrailSelection,
@@ -1091,7 +1092,10 @@ def invoke_model_test(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         logger.exception("Model invoke-test failed for %s", request.model_id)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Model invocation failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=caller_error_detail(e, "Model invocation failed", logger),
+        )
 
     return ModelInvokeTestResponse(
         model_id=request.model_id,
@@ -1203,7 +1207,7 @@ def _register_agent(request: AgentCreateRequest, db: Session, user: UserInfo) ->
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -1859,7 +1863,7 @@ def _deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             if ci_future is not None:
                 ci_future.cancel()
@@ -2319,7 +2323,7 @@ def _update_deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             logger.error("Failed to build artifact for agent %s: %s", agent.id, e)
             return
@@ -4052,7 +4056,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to describe harness: {str(e)}"
+                detail=caller_error_detail(e, "Failed to describe harness", logger)
             )
 
     try:
@@ -4060,7 +4064,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -4150,7 +4154,7 @@ def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scop
             logger.error("Failed to rebuild artifact for oversized config on agent %s: %s", agent.id, e)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to rebuild artifact: {str(e)}"
+                detail=caller_error_detail(e, "Failed to rebuild artifact", logger)
             )
         other_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         env_vars = other_env_vars | _config_json_env_var(config_json, other_env_vars, artifact_bucket, artifact_key, agent.region)
@@ -4175,7 +4179,7 @@ def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scop
         logger.error("Failed to redeploy agent %s: %s", agent.id, e)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to redeploy agent: {str(e)}"
+            detail=caller_error_detail(e, "Failed to redeploy agent", logger)
         )
 
     return _agent_response(agent, db)
@@ -4729,7 +4733,7 @@ def get_guardrail_interventions(
         logger.warning("Guardrail intervention query failed for agent %s: %s", agent_id, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Unable to query guardrail interventions: {exc}",
+            detail=caller_error_detail(exc, "Unable to query guardrail interventions", logger),
         ) from exc
     return GuardrailInterventionsResponse(interventions=records)
 
@@ -5428,7 +5432,7 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="ACPS client is not configured in this environment",
-            error=str(e),
+            error=public_error_message(e),
         )
 
     try:
@@ -5476,5 +5480,5 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="OBO token exchange failed",
-            error=str(e),
+            error=public_error_message(e),
         )

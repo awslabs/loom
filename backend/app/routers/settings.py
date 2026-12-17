@@ -15,6 +15,7 @@ from app.models.tag_policy import TagPolicy
 from app.models.tag_profile import TagProfile
 from app.models.site_setting import SiteSetting
 from app.models.vpc_config import VpcConfig
+from app.services.redaction import caller_error_detail
 
 logger = logging.getLogger(__name__)
 
@@ -673,7 +674,7 @@ def list_bedrock_guardrails(
         logger.warning("ListGuardrails failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Unable to list Bedrock guardrails: {exc}",
+            detail=caller_error_detail(exc, "Unable to list Bedrock guardrails", logger),
         ) from exc
 
 

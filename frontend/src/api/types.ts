@@ -630,6 +630,8 @@ export interface AuthorizerConfigCreateRequest {
   user_client_id?: string;
   user_client_secret?: string;
   user_redirect_uri?: string;
+  /** Resource tags from a tag profile. Must include loom:group. */
+  tags?: Record<string, string>;
 }
 
 export interface AuthorizerConfigUpdateRequest {

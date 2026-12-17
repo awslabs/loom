@@ -11,10 +11,6 @@ from src.integrations.approval import (
 )
 
 
-def _ci_input(action_type: str) -> dict[str, Any]:
-    return {"code_interpreter_input": {"action": {"type": action_type, "code": "print(1)"}}}
-
-
 def _hook(rules: list[str]) -> ApprovalHook:
     return ApprovalHook(policies=[{
         "name": "Guard", "policy_type": "loop_hook", "tool_match_rules": rules,
@@ -33,37 +29,43 @@ def _event(name: str, tool_input: Any, state: dict[str, Any] | None = None) -> M
 
 
 class TestCodeInterpreterNames(unittest.TestCase):
-    """The ADK agent names its code interpreter tools per operation
-    (code_interpreter_execute_code, ...); a rule written that way must gate the
-    matching Strands operation too, and the family name must still gate all."""
+    """The code interpreter is one tool per operation (code_interpreter_execute_code,
+    ...), as in the ADK agent. An operation rule gates that operation, and the
+    family name code_interpreter still gates all of them."""
 
-    def test_operation_names_derived_from_action(self) -> None:
-        self.assertEqual(_match_names("code_interpreter", _ci_input("executeCode")),
-                         ["code_interpreter", "code_interpreter_execute_code"])
-        self.assertEqual(_match_names("code_interpreter", _ci_input("writeFiles")),
-                         ["code_interpreter", "code_interpreter_write_files"])
+    OPERATIONS = (
+        "code_interpreter_execute_code", "code_interpreter_execute_command", "code_interpreter_write_files",
+        "code_interpreter_read_files", "code_interpreter_list_files", "code_interpreter_remove_files",
+    )
+
+    def test_each_operation_also_answers_to_the_family_name(self) -> None:
+        for name in self.OPERATIONS:
+            with self.subTest(name=name):
+                self.assertEqual(_match_names(name), [name, "code_interpreter"])
 
     def test_operation_rule_gates_only_that_operation(self) -> None:
         rules = ["code_interpreter_execute_code"]
-        self.assertTrue(_matches_tool("code_interpreter", rules, _ci_input("executeCode")))
-        self.assertFalse(_matches_tool("code_interpreter", rules, _ci_input("readFiles")))
+        self.assertTrue(_matches_tool("code_interpreter_execute_code", rules))
+        self.assertFalse(_matches_tool("code_interpreter_read_files", rules))
 
-    def test_family_and_glob_rules_still_gate_everything(self) -> None:
+    def test_family_and_glob_rules_gate_every_operation(self) -> None:
         for rules in (["code_interpreter"], ["code_interpreter*"], ["*"], []):
-            with self.subTest(rules=rules):
-                self.assertTrue(_matches_tool("code_interpreter", rules, _ci_input("executeCommand")))
+            for name in self.OPERATIONS:
+                with self.subTest(rules=rules, name=name):
+                    self.assertTrue(_matches_tool(name, rules))
 
-    def test_adk_spelling_also_answers_to_the_family_name(self) -> None:
-        self.assertTrue(_matches_tool("code_interpreter_execute_code", ["code_interpreter"]))
+    def test_other_tools_are_matched_by_their_own_name_only(self) -> None:
+        self.assertEqual(_match_names("db_write"), ["db_write"])
+        self.assertFalse(_matches_tool("db_write", ["code_interpreter"]))
 
-    def test_malformed_input_falls_back_to_the_tool_name(self) -> None:
-        for bad in (None, "x", {}, {"code_interpreter_input": "x"}, {"code_interpreter_input": {"action": "x"}}):
-            with self.subTest(bad=bad):
-                self.assertEqual(_match_names("code_interpreter", bad), ["code_interpreter"])
+    def test_hook_interrupts_for_a_family_rule(self) -> None:
+        event = _event("code_interpreter_execute_code", {"code": "print(1)"})
+        _hook(["code_interpreter"])._check_approval(event)
+        event.interrupt.assert_called_once()
 
-    def test_hook_interrupts_for_an_adk_style_rule(self) -> None:
-        event = _event("code_interpreter", _ci_input("executeCode"))
-        _hook(["code_interpreter_execute_code"])._check_approval(event)
+    def test_hook_interrupts_for_an_operation_rule(self) -> None:
+        event = _event("code_interpreter_execute_command", {"command": "ls"})
+        _hook(["code_interpreter_execute_command"])._check_approval(event)
         event.interrupt.assert_called_once()
 
 

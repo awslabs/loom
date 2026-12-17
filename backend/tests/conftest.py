@@ -49,7 +49,25 @@ init_db()
 
 
 @pytest.fixture(autouse=True)
-def _default_auth_bypass(monkeypatch):
+def _no_local_loom_config(monkeypatch):
+    """Strip the developer's LOOM_* configuration from the environment.
+
+    `make test` includes etc/environment.sh, which exports the local
+    deployment's settings. The app reads these per call, so they reach tests
+    that assume an unconfigured deployment: LOOM_COGNITO_USER_POOL_ID alone
+    disables the auth bypass and fails 345 router tests closed with 401, and
+    the LiteLLM and Cognito region values override the defaults other tests
+    assert. LOOM_DATABASE_URL is kept because it was pointed at the throwaway
+    database above. Tests that need a value set it themselves.
+    """
+    for name in list(os.environ):
+        if name.startswith("LOOM_") and name != "LOOM_DATABASE_URL":
+            monkeypatch.delenv(name)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _default_auth_bypass(_no_local_loom_config, monkeypatch):
     monkeypatch.setenv("LOOM_ALLOW_UNAUTHENTICATED_LOCAL_DEV", "true")
     monkeypatch.setattr("app.dependencies.auth._is_loopback_request", lambda request: True)
     yield

@@ -26,6 +26,15 @@ AGENT_SOURCE_DIRS: dict[str, Path] = {
     "adk": _AGENTS_DIR / "adk_agent",
 }
 
+# Wheel platforms the agent artifact installs for. The PYTHON_3_13 direct
+# code runtime runs on Amazon Linux 2023 (glibc 2.34), so manylinux_2_28
+# wheels load. Releases that publish only manylinux_2_28 for aarch64, as
+# Pillow >= 12.3 and litellm >= 1.93 do, carry security fixes that
+# manylinux2014 alone could not install. pip matches --platform exactly, so
+# manylinux2014 stays in the list for the many packages that publish only
+# that tag. Keep in step with each agent's `make lock` target.
+ARTIFACT_PLATFORMS: tuple[str, ...] = ("manylinux_2_28_aarch64", "manylinux2014_aarch64")
+
 
 def _merge_tags(
     tag_policies: list[dict[str, Any]] | None = None,
@@ -148,7 +157,7 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
             "-r", str(requirements),
             "-t", tmp_dir,
             "--quiet",
-            "--platform", "manylinux2014_aarch64",
+            *(arg for platform in ARTIFACT_PLATFORMS for arg in ("--platform", platform)),
             "--only-binary=:all:",
             "--python-version", "3.13",
             "--implementation", "cp",
@@ -157,7 +166,7 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
             subprocess.run(pip_cmd, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as exc:
             # pip's own error lines (e.g. "No matching distribution found for
-            # X==1.2.3" when a pin has no manylinux2014_aarch64 wheel) are the
+            # X==1.2.3" when a pin has no wheel for ARTIFACT_PLATFORMS) are the
             # only useful part of a failure; without them the deploy log just
             # says "returned non-zero exit status 1".
             raise RuntimeError(

@@ -234,3 +234,32 @@ class TestLogsDoNotContainSecretPaths(unittest.TestCase):
             "A secret path is being logged. Name the resource instead:\n  "
             + "\n  ".join(offenders),
         )
+
+
+class TestPublicErrorMessage(unittest.TestCase):
+    """public_error_message: what an API caller may see about a failure."""
+
+    def test_client_error_keeps_aws_code_and_message_only(self) -> None:
+        from botocore.exceptions import ClientError
+
+        from app.services.redaction import public_error_message
+
+        exc = ClientError(
+            {
+                "Error": {"Code": "ValidationException", "Message": "Runtime is not ready"},
+                "ResponseMetadata": {"HTTPHeaders": {"x-amzn-requestid": "internal-request-id"}},
+            },
+            "InvokeAgentRuntime",
+        )
+        message = public_error_message(exc, reference="inv-1")
+        self.assertEqual(message, "ValidationException: Runtime is not ready")
+        self.assertNotIn("internal-request-id", message)
+
+    def test_other_exceptions_are_generic_with_reference(self) -> None:
+        from app.services.redaction import public_error_message
+
+        exc = RuntimeError("could not connect to db-primary.internal (10.0.3.7:5432)")
+        message = public_error_message(exc, reference="inv-1")
+        self.assertNotIn("10.0.3.7", message)
+        self.assertNotIn("db-primary.internal", message)
+        self.assertIn("inv-1", message)

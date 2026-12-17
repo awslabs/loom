@@ -154,3 +154,38 @@ class TestOboTokenSSRFGuardAndTokenLeak(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOboEntraDetection(unittest.TestCase):
+    """_get_obo_token chooses the Entra jwt-bearer grant by the well-known URL's
+    host, not by whether the URL merely contains login.microsoftonline.com."""
+
+    def _exchange(self, well_known_url: str, token_host: str) -> dict:
+        server = _make_server(oauth2_well_known_url=well_known_url, oauth2_audience="api://downstream")
+        with patch("app.services.mcp.safe_get") as mock_safe_get, \
+             patch("app.services.mcp.safe_post") as mock_safe_post, \
+             patch("app.services.mcp.get_trusted_oauth_hosts", return_value={token_host}):
+            mock_safe_get.return_value.raise_for_status.return_value = None
+            mock_safe_get.return_value.json.return_value = {
+                "token_endpoint": f"https://{token_host}/oauth2/token",
+            }
+            mock_safe_post.return_value.status_code = 200
+            mock_safe_post.return_value.json.return_value = {"access_token": "downstream-token"}  # nosec B105
+            self.assertEqual(_get_obo_token(server, "user-access-token"), "downstream-token")
+        _, kwargs = mock_safe_post.call_args
+        return kwargs["data"]
+
+    def test_entra_host_uses_jwt_bearer_grant(self) -> None:
+        data = self._exchange(
+            "https://login.microsoftonline.com/tenant/v2.0/.well-known/openid-configuration",
+            "login.microsoftonline.com",
+        )
+        self.assertEqual(data["grant_type"], "urn:ietf:params:oauth:grant-type:jwt-bearer")
+
+    def test_entra_name_in_path_of_other_host_is_not_entra(self) -> None:
+        data = self._exchange(
+            "https://auth.example.com/login.microsoftonline.com/.well-known/openid-configuration",
+            "auth.example.com",
+        )
+        self.assertNotEqual(data.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer")
+        self.assertIn("subject_token", data)

@@ -510,9 +510,22 @@ function resolveRoles(roles: string[] | undefined, groupMappings?: Record<string
   });
 }
 
+/** Hostname of an issuer URL, or "" if it doesn't parse. */
+function issuerHost(iss?: string): string {
+  if (!iss) return "";
+  try {
+    return new URL(iss).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 function subAnnotation(sub?: string, aud?: string | string[], iss?: string): string | undefined {
   if (!sub) return undefined;
-  if (iss?.includes("okta.com") || iss?.includes("cognito-idp")) {
+  const host = issuerHost(iss);
+  // Okta and Cognito put a per-user identifier in `sub`; compare hosts, not
+  // substrings, so a lookalike issuer isn't labelled as either.
+  if (host === "okta.com" || host.endsWith(".okta.com") || /^cognito-idp\.[a-z0-9-]+\.amazonaws\.com$/.test(host)) {
     return "user identifier";
   }
   const clientId = Array.isArray(aud) ? aud[0] : aud;

@@ -334,6 +334,37 @@ class TestInvocationsRouter(unittest.TestCase):
     @patch("app.routers.invocations.derive_log_group")
     @patch("app.routers.invocations.invoke_agent")
     @patch("app.routers.invocations.compute_client_duration")
+    def test_invoke_agent_error_hides_internal_exception_text(self, mock_compute_duration, mock_invoke,
+                                                              mock_derive_log_group, mock_compute_cold_start,
+                                                              mock_parse_agent_start, mock_get_log_events):
+        """An unexpected exception's text reaches the server log, not the caller:
+        neither the error event nor the stored invocation error carries it."""
+        mock_invoke.side_effect = RuntimeError("could not connect to db-primary.internal (10.0.3.7:5432)")
+
+        response = self.client.post(
+            f"/api/agents/{self.agent.id}/invoke",
+            json={"prompt": "Test prompt", "qualifier": "DEFAULT"}
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: error", response.text)
+        self.assertNotIn("db-primary.internal", response.text)
+        self.assertIn("see the server logs", response.text)
+        session = self.TestingSessionLocal()
+        try:
+            stored = session.query(Invocation).filter(Invocation.status == "error").all()
+            self.assertTrue(stored)
+            for invocation in stored:
+                self.assertNotIn("db-primary.internal", invocation.error_message or "")
+        finally:
+            session.close()
+
+    @patch("app.routers.invocations.get_log_events")
+    @patch("app.routers.invocations.parse_agent_start_time")
+    @patch("app.routers.invocations.compute_cold_start")
+    @patch("app.routers.invocations.derive_log_group")
+    @patch("app.routers.invocations.invoke_agent")
+    @patch("app.routers.invocations.compute_client_duration")
     def test_list_sessions(self, mock_compute_duration, mock_invoke, mock_derive_log_group,
                           mock_compute_cold_start, mock_parse_agent_start, mock_get_log_events):
         """Test listing sessions for an agent."""

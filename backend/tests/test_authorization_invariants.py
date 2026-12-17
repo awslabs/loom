@@ -619,6 +619,17 @@ RESOURCE_POLICY_WRITE_ACTIONS = ("put_resource_policy", "delete_resource_policy"
 ECS_TEMPLATE = APP_DIR.parent / "iac" / "ecs.yaml"
 
 
+def _trusted_services(role: dict) -> set[str]:
+    """Service principals an IAM role resource's trust policy allows to assume it."""
+    services: set[str] = set()
+    document = role.get("Properties", {}).get("AssumeRolePolicyDocument") or {}
+    for statement in document.get("Statement", []):
+        principal = statement.get("Principal") or {}
+        service = principal.get("Service", []) if isinstance(principal, dict) else []
+        services.update([service] if isinstance(service, str) else service)
+    return services
+
+
 def _load_cfn_template(path: pathlib.Path) -> dict:
     """Parse a CloudFormation template, treating intrinsic tags (!Sub, !Ref, ...) as plain values."""
     import yaml
@@ -665,7 +676,7 @@ class TestLoomCannotWriteResourcePolicies(unittest.TestCase):
         task_roles = [
             r for r in resources.values()
             if r.get("Type") == "AWS::IAM::Role"
-            and "ecs-tasks.amazonaws.com" in str(r["Properties"].get("AssumeRolePolicyDocument"))
+            and any(service == "ecs-tasks.amazonaws.com" for service in _trusted_services(r))
             and any("bedrock-agentcore:*" in str(p) for p in r["Properties"].get("Policies", []))
         ]
         self.assertTrue(task_roles, "no ECS task role granting bedrock-agentcore:* found in ecs.yaml")

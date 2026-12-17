@@ -36,6 +36,7 @@ from app.routers.utils import (
 )
 
 from app.services.agentcore import invoke_agent, invoke_agent_ws
+from app.services.redaction import public_error_message
 from app.services.harness import invoke_harness_stream
 from app.services.guardrails import (
     GuardrailError,
@@ -1009,26 +1010,30 @@ async def invoke_agent_stream(
         })
 
     except Exception as e:
-        # Handle errors — include full exception details for debugging
+        # Full exception details go to the server log only. The caller (and
+        # invocation history, which the same users read) gets
+        # public_error_message, which keeps AWS's own error text but not the
+        # raw response or an arbitrary exception's internals.
         error_detail = str(e)
         if hasattr(e, "response"):
             try:
                 error_detail = f"{error_detail} | Response: {e.response}"
             except Exception:
                 pass
-        logger.error("Invocation failed for agent %s session %s (token_source=%s): %s",
-                      agent.id, session_id, token_source, error_detail)
+        logger.error("Invocation %s failed for agent %s session %s (token_source=%s): %s",
+                      invocation_id, agent.id, session_id, token_source, error_detail)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
         finalized = True
         db.commit()
 
         yield format_sse_event("error", {
-            "message": f"Invocation failed: {error_detail}"
+            "message": f"Invocation failed: {public_detail}"
         })
 
     finally:
@@ -1474,16 +1479,17 @@ async def invoke_harness_agent_stream(
         })
 
     except Exception as e:
-        error_detail = str(e)
-        logger.error("Harness invocation failed for agent %s session %s: %s", agent.id, session_id, error_detail)
+        logger.error("Harness invocation %s failed for agent %s session %s: %s",
+                     invocation_id, agent.id, session_id, e)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
         db.commit()
-        yield format_sse_event("error", {"message": f"Invocation failed: {error_detail}"})
+        yield format_sse_event("error", {"message": f"Invocation failed: {public_detail}"})
 
 
 @router.post("/{agent_id}/invoke")
@@ -2072,8 +2078,11 @@ async def invoke_agent_websocket(
             except StopAsyncIteration:
                 pass
             except Exception as e:
-                logger.error("WebSocket invocation error: %s", e)
-                await websocket.send_json({"type": "error", "content": str(e)})
+                logger.error("WebSocket invocation error (session %s): %s", session_id, e)
+                await websocket.send_json({
+                    "type": "error",
+                    "content": public_error_message(e, reference=session_id),
+                })
 
             # The first frame was consumed for authentication, so the loop
             # reads the next one here rather than at the top.

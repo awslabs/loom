@@ -46,3 +46,27 @@ def redacted_error(exc: BaseException, *secrets: str | None) -> str:
     onward.
     """
     return redact(str(exc), *secrets)
+
+
+def public_error_message(exc: BaseException, reference: str | None = None) -> str:
+    """A description of `exc` that is safe to return to the caller who triggered it.
+
+    `redacted_error` removes known secret values; this answers a different
+    question, which is what an API caller may see at all. `str(exc)` of an
+    arbitrary exception can carry internal hostnames, SQL, file paths or, for
+    botocore, the raw response with its HTTP headers, and none of that is
+    meant for the caller. An AWS `ClientError` is the exception here: its
+    error code and message are the service's own client-facing text, and are
+    what tells a user why their agent runtime refused the call. Everything
+    else becomes a generic message carrying `reference`, so the full error
+    can be found in the server log.
+    """
+    from botocore.exceptions import ClientError
+
+    if isinstance(exc, ClientError):
+        error = exc.response.get("Error", {}) if isinstance(exc.response, dict) else {}
+        code = error.get("Code") or "ClientError"
+        message = error.get("Message")
+        return f"{code}: {message}" if message else code
+    suffix = f" (reference {reference})" if reference else ""
+    return f"internal error{suffix}; see the server logs for details"

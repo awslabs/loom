@@ -461,7 +461,7 @@ Each session contains one or more invocations. Timing measurements and latency d
 | `ltm_cost` | REAL | Long-term memory cost |
 | `cost_source` | TEXT | "estimated" (from invoke duration) or "usage_logs" (from CloudWatch) |
 | `status` | TEXT NOT NULL | `pending`, `streaming`, `complete`, `error` |
-| `error_message` | TEXT | Error detail if status is `error` |
+| `error_message` | TEXT | Caller-safe error detail if status is `error` (see the SSE `error` event) |
 | `created_at` | DATETIME NOT NULL | Invocation creation timestamp |
 
 **Computed fields (not stored in the database):**
@@ -1024,6 +1024,8 @@ The `tool_use` event is emitted when the agent invokes a tool during streaming. 
 
 The `has_token` and `token_source` fields in `session_start` indicate whether an OAuth token was used for the invocation.
 
+The `error` event's message, and the invocation's stored `error_message`, come from `redaction.public_error_message` (1.10.7). An AWS `ClientError` is reported as its own `Code: Message`, which is how a runtime's refusal reaches the user. Any other exception is reported as `internal error (reference <invocation_id>)`, and its full text, including a botocore response, is written only to the server log under that invocation id. The WebSocket invoke path's `error` frame follows the same rule, keyed by session id. Before 1.10.7 both carried `str(e)` and, for AWS errors, the raw response, to any `invoke` caller.
+
 ### Cost Dashboard
 
 | Method | Path | Description |
@@ -1358,6 +1360,8 @@ Consequences, all deliberate:
 `routers/utils.py`'s `bindable_role_arns()` defines entitlement as either (a) the ARN has a `ManagedRole` row the caller can reach, or (b) the ARN is already the execution role of an agent the caller can reach. Clause (b) is load bearing: the roles Loom creates for itself during deploy get no `ManagedRole` row, so requiring (a) alone would break redeploys. `assert_role_arn_bindable()` runs at all four deploy entry points, the discovery listing is filtered through the same set — it was also an inventory of the account's IAM to any `agent:read` holder — and `_sync_role_policy()` now takes the caller and re-checks, which is what stops an agent that had a foreign role attached *before* this fix from still reaching the IAM write.
 
 **Discovery endpoints must be absolute https URLs.** `fetch_discovery()` copied `authorization_endpoint` out of the OIDC document verbatim. `routers/security.py` concatenates it into `authorize_url`, and the SPA assigns that to `window.location.href` — so a `javascript:` URL in a discovery document executed in Loom's own origin, where the session tokens live in `sessionStorage`. Registering the authorizer takes `security:write` and clicking Link Account takes `agent:read`, so the plant and the trigger are different roles. `require_https_endpoint()` is applied to `jwks_uri`, `authorization_endpoint` and `token_endpoint` at discovery time, again in `security.py` before the URL is handed to the SPA (rows written before the check existed are still in the database), and a third time in the frontend's shared `getAuthorizerLinkAuthorizeUrl()` — placed in the fetcher rather than in each caller so a new navigation site cannot miss it, since the browser is where the consequence lands.
+
+**Discovery fetch errors don't echo the exception (1.10.7).** `fetch_discovery()` raised `OIDCDiscoveryError` with `str(e)` of the underlying error, and `POST /api/settings/identity-providers/test-discovery` and `GET /api/settings/identity-providers/{idp_id}/discover` return that message to the caller. The message now names only the kind of failure (blocked by the outbound network policy, an HTTP status, a timeout, invalid JSON, unreachable), so an SSRF block or connection error can't describe what an internal address resolved to. The full exception is logged.
 
 **Secret paths are not logged either.** None of these paths *is* a secret — `loom/mcp/42/oauth2-client-secret` is a deterministic function of the row id and the secret kind. But it carries no information an operator does not already get from "the OAuth2 client secret for MCP server 42", and a log line that looks like a credential locator costs a scanner finding and a security review every time someone reads it. So the paths are out of the logs and the resource is named instead.
 

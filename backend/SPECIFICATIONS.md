@@ -1818,6 +1818,13 @@ The Strands Agent framework `before_tool_call` hook intercepts tool calls. When 
 3. The user's decision is submitted via `POST /api/approvals/{request_id}/decision`.
 4. The agent is resumed with `interruptResponse` containing the decision.
 
+**The reviewer sees the whole tool input (issue #128).** Approving runs the call's full input, so the request carries all of it. `format_tool_input()` (`tool_input_display.py`, kept identical in both agents and `backend/app/services/`) renders the input as indented JSON and shows invisible format characters (zero-width and bidirectional controls) as `\uXXXX` escapes. The interrupt reason carries `tool_input_summary` (the text), `tool_input_size` (UTF-8 bytes of the full formatted input) and `tool_input_truncated`. The review limit is 32 KB (`APPROVAL_INPUT_MAX_BYTES`). An input over it is cut to 32 KB, flagged as truncated, and can't be approved, which three layers enforce:
+- The approval dialog disables **Approve** and explains why.
+- The backend turns an `approved` or `trusted` decision on a truncated request into `rejected`, on both the custom-agent interrupt path and the managed-agent `user_confirmation` path.
+- The agent refuses the call whatever the answer: the Strands hook cancels it, and the ADK handler sends `confirmed: false` on resume.
+
+Agents deployed before #128 cut the input at 500 characters without flagging it and don't send `tool_input_size`. The backend treats a summary of 500 or more characters with no size as truncated, so such requests can't be approved until the agent is redeployed.
+
 ### 13.2 Tool Context Interrupt (Custom Agents — Method 2)
 
 Individual tools embed approval logic using `agents/strands_agent/src/integrations/approval.py`. Tools call `require_approval()` to pause and wait for human input. Approval decisions can be cached per session via `approval_cache_ttl`.
@@ -1849,7 +1856,7 @@ All approval events are recorded in `approval_logs` table: `request_id`, `sessio
 
 | Event | Description |
 |-------|-------------|
-| `approval_request` | Agent paused — awaiting user decision. Contains `request_id`, `tool_name`, `tool_input_summary`, `timeout_seconds`. |
+| `approval_request` | Agent paused — awaiting user decision. Contains `request_id`, `tool_name`, `tool_input_summary`, `tool_input_size` (bytes, or null for agents that predate size reporting), `tool_input_truncated`, `timeout_seconds`. See §13.1. |
 | `approval_resolved` | Decision made. Contains `request_id`, `status` (approved/rejected/timeout), `decided_by`, `reason`. |
 | `elicitation_request` | MCP server requesting structured input. Contains `elicitation_id`, `server_name`, `schema`, `message`. |
 | `guardrail` | Bedrock guardrail intervened (enforce) or detected (monitor). Contains `mode`, `source` (INPUT/OUTPUT/UNKNOWN), `action` (intervened/detected), `guardrail_id`, `guardrail_version`, `policies[]` (`policy`, `type`/`name`, `action` — never matched text). See § 17. |

@@ -24,6 +24,7 @@ adk_agent/
 │   │   ├── a2a_client.py         # A2A agent client vending (RemoteA2aAgent)
 │   │   ├── memory.py             # AgentCore Memory plugin (MemoryPlugin)
 │   │   ├── approval.py           # HITL/approval policy translation layer
+│   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
 │   │   └── code_interpreter.py   # AgentCore Code Interpreter tool wrapper
 │   └── telemetry.py        # OTEL instrumentation (TelemetryPlugin)
 ├── tests/
@@ -112,6 +113,8 @@ ADK's HITL primitive (`ToolContext.request_confirmation()` + a `require_confirma
 - Policy rules match each `code_interpreter_*` tool under its own name and under `code_interpreter`, as the Strands agent does, so one rule gates all six tools in both frameworks.
 
 Approval decisions resume via a synthetic `adk_request_confirmation` FunctionCall in session history, translated in `handler.py` to/from Loom's existing `interruptResponse` wire contract — callers see no difference from `strands_agent`.
+
+The confirmation request carries the call's whole input (`src/integrations/tool_input_display.py`) up to 32 KB. A larger input is flagged as truncated, and the resume path answers `confirmed: false` for it whatever the reviewer chose, because nobody saw all of it.
 
 **Known parity gap:** MCP elicitation (Strands' `ctx.elicit()` / `{"elicitation": ...}` event) and the `{"token_info": ...}` OBO-token-metadata event are not wired for the WebSocket (`ws_invoke`) path — approval policies are applied on that path too (the backend sends them with every prompt), and a tool requiring approval over WebSocket surfaces an error directing the client to fall back to the HTTP `interruptResponse` flow.
 

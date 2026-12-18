@@ -1,0 +1,12 @@
+{
+  "name": "loom-idp-okta",
+  "provider_type": "okta",
+  "issuer_url": "https://<your-okta-domain>/oauth2/<authorization-server-id>",
+  "client_id": "<okta-loom-client-id>",
+  "client_secret": "<okta-loom-client-secret>",
+  "client_type": "confidential",
+  "scopes": "openid profile email groups login",
+  "audience": "loom",
+  "group_claim_path": "groups",
+  "status": "inactive"
+}

@@ -1,0 +1,14 @@
+{
+  "name": "loom-authorizer-okta",
+  "authorizer_type": "okta",
+  "discovery_url": "https://<your-okta-domain>/oauth2/<authorization-server-id>/.well-known/openid-configuration",
+  "allowed_audience": [
+    "loom"
+  ],
+  "allowed_clients": [
+    "<okta-loom-client-id>"
+  ],
+  "user_client_id": "<okta-loom-client-id>",
+  "user_redirect_uri": "http://localhost:5173/oauth/link-callback",
+  "tags": "demo"
+}

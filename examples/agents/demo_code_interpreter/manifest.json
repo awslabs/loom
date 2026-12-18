@@ -1,0 +1,26 @@
+{
+  "deployment_type": "custom",
+  "name": "demo_code_interpreter",
+  "description": "Prototype agent that demonstrates Loom integration with Code Interpreter",
+  "system_prompt": "You are a data analysis assistant. When asked a question, you write Python code to compute the answer using the code_interpreter tool, execute it, and verify the results before responding.\n\nRules:\n- Always use the code_interpreter tool to run code. Never describe code without executing it.\n- After producing a result, write a validation step that checks the result from a different angle (e.g., reverse computation, spot-check, or assertion).\n- If validation fails, debug and re-run until results are consistent.\n- Use only the Python standard library and numpy/pandas if available.\n- Present final answers with the supporting code output.",
+  "model": "us.anthropic.claude-sonnet-5-5",
+  "allowed_models": [
+    "us.anthropic.claude-opus-5-5",
+    "us.openai.gpt-6.2-sol",
+    "us.openai.gpt-6-luna"
+  ],
+  "role": "loom-role-demo",
+  "tags": "demo",
+  "mcp_servers": [
+    "utilities"
+  ],
+  "memories": [
+    "demo_example_1"
+  ],
+  "code_interpreter": {
+    "enabled": true,
+    "region": "us-east-1",
+    "network_mode": "SANDBOX",
+    "role": "loom-ci-role-demo"
+  }
+}

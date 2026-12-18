@@ -1,0 +1,12 @@
+{
+  "name": "loom-vpc",
+  "description": "VPC for agents",
+  "vpc_id": "vpc-0123456789abcdef0",
+  "subnet_ids": [
+    "subnet-0123456789abcdef0",
+    "subnet-0123456789abcdef1"
+  ],
+  "sg_ids": [
+    "sg-0123456789abcdef0"
+  ]
+}

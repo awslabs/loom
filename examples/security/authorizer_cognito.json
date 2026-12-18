@@ -1,0 +1,13 @@
+{
+  "name": "loom-authorizer-cognito",
+  "authorizer_type": "cognito",
+  "pool_id": "us-east-1_EXAMPLE",
+  "discovery_url": "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_EXAMPLE/.well-known/openid-configuration",
+  "allowed_clients": [
+    "<cognito-m2m-client-id>",
+    "<cognito-user-client-id>"
+  ],
+  "user_client_id": "<cognito-user-client-id>",
+  "user_redirect_uri": "http://localhost:5173/oauth/link-callback",
+  "tags": "demo"
+}

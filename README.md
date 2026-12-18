@@ -11,6 +11,8 @@ Amazon Bedrock AgentCore gives you excellent runtime primitives. Turning those p
 
 ![Loom Platform Catalog](assets/loom_catalog.png)
 
+The demo agents in this catalog, plus the identity providers, authorizers, MCP servers, memory and evaluations they use, are in [`examples/`](examples/README.md) as importable JSON.
+
 ## Why organizations use Loom
 
 - **Ship agents in minutes, not sprints.** A guided wizard provisions the execution role, credential providers, log groups and tags for you. Bring your own code or deploy a fully managed agent through AgentCore harness with no code at all.

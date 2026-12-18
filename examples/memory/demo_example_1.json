@@ -1,0 +1,24 @@
+{
+  "name": "demo_example_1",
+  "description": "Short-term and long-term memory for demo",
+  "event_expiry_duration": 7,
+  "memory_strategies": [
+    {
+      "strategy_type": "summary",
+      "name": "demo_summary",
+      "description": "Demo summary strategy",
+      "namespaces": [
+        "/strategy/{memoryStrategyId}/actor/{actorId}/session/{sessionId}"
+      ]
+    },
+    {
+      "strategy_type": "user_preference",
+      "name": "demo_user_preference",
+      "description": "Demo user preference strategy",
+      "namespaces": [
+        "/strategy/{memoryStrategyId}/actor/{actorId}/"
+      ]
+    }
+  ],
+  "tags": "demo-user-1"
+}

@@ -65,19 +65,6 @@ function estimateTokens(text: string): number {
   return Math.round(text.length / 4);
 }
 
-// Mirrors backend/app/services/deployment.py's MAX_SYSTEM_PROMPT_BYTES — a
-// custom-deploy agent's system prompt shares AgentCore Runtime V2's 1536-byte
-// total environmentVariables budget with fixed OTEL/workload-identity vars
-// and the AGENT_CONFIG_JSON skeleton, so it's capped well below 1536 itself.
-// Only applies to deploymentType === "custom" (CreateAgentRuntime) — managed/
-// harness agents pass their system prompt via CreateHarness's dedicated
-// systemPrompt field instead and aren't subject to this limit.
-const MAX_SYSTEM_PROMPT_BYTES = 500;
-
-function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
-
 function truncateMiddle(value: string, keep = 8): string {
   if (value.length <= keep * 2 + 1) return value;
   return `${value.slice(0, keep)}…${value.slice(-keep)}`;
@@ -580,11 +567,6 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   };
 
   const hasValidationErrors = nameError !== "" || idleTimeoutError !== "" || maxLifetimeError !== "";
-  // Only custom-deploy agents share AgentCore Runtime V2's environmentVariables
-  // budget for their system prompt — managed/harness agents pass it via
-  // CreateHarness's dedicated systemPrompt field and aren't capped by this.
-  const systemPromptBytes = utf8ByteLength(systemPrompt);
-  const systemPromptTooLarge = deploymentType === "custom" && systemPromptBytes > MAX_SYSTEM_PROMPT_BYTES;
   // loom:group is what authorization is keyed on, so the API refuses a create
   // without it — block the deploy rather than surface a 400.
   const missingGroupTag = !tagValues["loom:group"];
@@ -753,7 +735,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   // (jumping directly to a step) stays unrestricted — steps show state, not gates.
   const stepValid = (i: number): boolean => {
     switch (i) {
-      case 1: return !!name.trim() && !nameError && !!modelId && !systemPromptTooLarge && !guardrailError;
+      case 1: return !!name.trim() && !nameError && !!modelId && !guardrailError;
       case 2: return !!selectedRoleId;
       case 4: return !idleTimeoutError && !maxLifetimeError;
       default: return true;
@@ -979,7 +961,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       if (harnessGuardrail) request.guardrail = harnessGuardrail;
       await onDeployHarness(request);
     } else {
-      if (!name.trim() || !modelId || !selectedRoleId || !onDeploy || hasValidationErrors || systemPromptTooLarge || missingGroupTag || guardrailError) return;
+      if (!name.trim() || !modelId || !selectedRoleId || !onDeploy || hasValidationErrors || missingGroupTag || guardrailError) return;
 
       // Resolve managed role to role_arn
       const roleArn = selectedRole?.role_arn ?? null;
@@ -1282,22 +1264,11 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                   <label className="text-sm font-medium">System prompt</label>
                   <div className="ml-auto flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
                     <span>{systemPrompt.length} chars · ~{estimateTokens(systemPrompt)} tokens</span>
-                    {deploymentType === "custom" && (
-                      <span className={systemPromptTooLarge ? "text-destructive font-medium" : ""}>
-                        {systemPromptBytes} / {MAX_SYSTEM_PROMPT_BYTES} bytes
-                      </span>
-                    )}
                     <button type="button" onClick={() => setSystemPromptExpanded(!systemPromptExpanded)} className="text-primary hover:underline">
                       {systemPromptExpanded ? "collapse" : "expand"}
                     </button>
                   </div>
                 </div>
-                {systemPromptTooLarge && (
-                  <p className="text-xs text-destructive">
-                    System prompt is too large ({systemPromptBytes} bytes, limit {MAX_SYSTEM_PROMPT_BYTES}). AgentCore Runtime V2
-                    caps the total environment variable payload at 1536 bytes, shared with fixed config and integrations — shorten the prompt to deploy.
-                  </p>
-                )}
                 <div className={`flex rounded-md border bg-muted/30 ${systemPromptExpanded ? "h-[28rem]" : "h-56"}`}>
                   <div
                     ref={promptGutterRef}
@@ -2147,11 +2118,6 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                               })}
                             </div>
                           )}
-                          {systemPromptTooLarge && (
-                            <p className="text-[11.5px] text-destructive">
-                              System prompt is too large ({systemPromptBytes} / {MAX_SYSTEM_PROMPT_BYTES} bytes) — shorten it to deploy.
-                            </p>
-                          )}
                         </div>
                         <button type="button" onClick={() => setStep(1)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>
@@ -2230,7 +2196,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           type="submit"
                           size="sm"
                           className="flex-1"
-                          disabled={isLoading || !name.trim() || !modelId || !selectedRoleId || (deploymentType === "custom" ? !onDeploy : !onDeployHarness) || hasValidationErrors || systemPromptTooLarge || missingGroupTag || !!guardrailError}
+                          disabled={isLoading || !name.trim() || !modelId || !selectedRoleId || (deploymentType === "custom" ? !onDeploy : !onDeployHarness) || hasValidationErrors || missingGroupTag || !!guardrailError}
                         >
                           {isLoading ? "Deploying..." : (exportAgentId ? "Update agent" : (deploymentType === "managed" ? "Deploy harness" : "Deploy agent"))}
                         </Button>

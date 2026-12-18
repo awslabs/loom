@@ -300,7 +300,7 @@ function AppContent() {
       ? `demo-user-${_demoAdminMatch[1]}`
       : undefined;
 
-  const { agents, loading, deleteStartTimes, updateStartTimes, fetchAgents, registerAgent, deployAgent, deployHarnessAgent, redeployAgent, refreshAgent, patchAgent, deleteAgent } = useAgents();
+  const { agents, loading, deleteStartTimes, updateStartTimes, fetchAgents, registerAgent, deployAgent, deployHarnessAgent, refreshAgent, patchAgent, deleteAgent } = useAgents();
 
   // Re-fetch agents after authentication completes and when navigating to agent tabs
   useEffect(() => {
@@ -759,11 +759,6 @@ function AppContent() {
                   sessionsLoading={sessionsLoading}
                   onSelectSession={handleSelectSession}
                   onSessionsRefresh={() => void refetchSessions()}
-                  onRedeploy={async (id) => {
-                    const agentName = agents.find(a => a.id === id)?.name ?? String(id);
-                    if (user && browserSessionId) trackAction(user.username ?? user.sub, browserSessionId, 'agent', 'redeploy', agentName);
-                    await redeployAgent(id);
-                  }}
                   onPatchAgent={patchAgent}
                   onRefreshAgents={() => void fetchAgents()}
                   canInvoke={effectiveHasScope("invoke")}

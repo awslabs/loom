@@ -38,6 +38,7 @@ from app.routers.utils import (
 )
 
 from app.services.agentcore import invoke_agent, invoke_agent_ws
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.harness import invoke_harness_stream
 from app.services.guardrails import (
     GuardrailError,
@@ -57,10 +58,46 @@ from app.services.mcp import user_api_key_secret_name
 from app.services.latency import compute_client_duration, compute_cold_start
 from app.services.secrets import get_secret
 from app.services.tokens import count_input_tokens, count_output_tokens
+from app.services.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
 from app.routers.agents import derive_log_group
 
 
 router = APIRouter(prefix="/api/agents", tags=["invocations"])
+
+
+# Agents deployed before issue #128 cut the input at this many characters and
+# didn't say so. A summary that long from an agent that doesn't report the
+# input size is treated as truncated until the agent is redeployed.
+_LEGACY_SUMMARY_CHARS = 500
+
+
+def _agent_tool_input_fields(reason: dict[str, Any]) -> dict[str, Any]:
+    """The tool-input fields of an approval request, from an agent interrupt reason.
+
+    A request is marked truncated when the agent says so, when its summary is
+    over the review limit, or when an agent that predates size reporting sent
+    a summary long enough to have been cut. Approval of a truncated request
+    is refused (see the decision mapping below).
+    """
+    summary = reason.get("tool_input_summary") or ""
+    if not isinstance(summary, str):
+        summary = str(summary)
+    size = reason.get("tool_input_size")
+    if isinstance(size, bool) or not isinstance(size, int):
+        return {
+            "tool_input_summary": summary,
+            "tool_input_size": None,
+            "tool_input_truncated": len(summary) >= _LEGACY_SUMMARY_CHARS,
+        }
+    truncated = bool(reason.get("tool_input_truncated"))
+    encoded = summary.encode("utf-8")
+    if len(encoded) > APPROVAL_INPUT_MAX_BYTES:
+        summary = encoded[:APPROVAL_INPUT_MAX_BYTES].decode("utf-8", errors="ignore")
+        truncated = True
+    return {"tool_input_summary": summary, "tool_input_size": size, "tool_input_truncated": truncated}
+
+
+_TRUNCATED_DENIAL_REASON = "The tool input was too large to review in full, so it can't be approved."
 
 
 def _decode_jwt_claims(token: str) -> dict[str, Any] | None:
@@ -784,7 +821,7 @@ async def invoke_agent_stream(
                                 "interrupt_id": intr.get("id", ""),
                                 "interrupt_name": intr.get("name", ""),
                                 "tool_name": intr.get("reason", {}).get("tool_name", intr.get("name", "")),
-                                "tool_input_summary": intr.get("reason", {}).get("tool_input_summary", ""),
+                                **_agent_tool_input_fields(intr.get("reason", {})),
                                 "policy_name": intr.get("reason", {}).get("policy_name", ""),
                                 "policy_type": intr.get("reason", {}).get("policy_type", "loop_hook"),
                                 "approval_mode": intr.get("reason", {}).get("approval_mode", "require_approval"),
@@ -796,11 +833,16 @@ async def invoke_agent_stream(
                             timeout = intr.get("reason", {}).get("timeout_seconds", 300)
                             decision = await wait_for_approval(request_id, timeout=float(timeout))
                             decision_str = decision.get("decision", "timeout")
+                            decision_reason = decision.get("reason")
+                            if approval_event["tool_input_truncated"] and decision_str in ("approved", "trusted"):
+                                # Nobody saw all of the input, so it can't be approved.
+                                decision_str = "rejected"
+                                decision_reason = _TRUNCATED_DENIAL_REASON
                             yield format_sse_event("approval_resolved", {
                                 "request_id": request_id,
                                 "status": decision_str,
                                 "decided_by": decision.get("decided_by"),
-                                "reason": decision.get("reason"),
+                                "reason": decision_reason,
                             })
 
                             # Map decision to interrupt response value
@@ -1015,26 +1057,30 @@ async def invoke_agent_stream(
         })
 
     except Exception as e:
-        # Handle errors — include full exception details for debugging
+        # Full exception details go to the server log only. The caller (and
+        # invocation history, which the same users read) gets
+        # public_error_message, which keeps AWS's own error text but not the
+        # raw response or an arbitrary exception's internals.
         error_detail = str(e)
         if hasattr(e, "response"):
             try:
                 error_detail = f"{error_detail} | Response: {e.response}"
             except Exception:
                 pass
-        logger.error("Invocation failed for agent %s session %s (token_source=%s): %s",
-                      agent.id, session_id, token_source, error_detail)
+        logger.error("Invocation %s failed for agent %s session %s (token_source=%s): %s",
+                      invocation_id, agent.id, session_id, token_source, error_detail)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
         finalized = True
         db.commit()
 
         yield format_sse_event("error", {
-            "message": f"Invocation failed: {error_detail}"
+            "message": f"Invocation failed: {public_detail}"
         })
 
     finally:
@@ -1317,7 +1363,7 @@ async def invoke_harness_agent_stream(
                     approval_event = {
                         "request_id": request_id,
                         "tool_name": tool_name,
-                        "tool_input_summary": tool_input.get("action_summary") or tool_input.get("message") or json.dumps(tool_input)[:200],
+                        **format_tool_input(tool_input),
                         "policy_name": tool_input.get("risk_level", ""),
                         "policy_type": "inline_function",
                         "approval_mode": "require_approval",
@@ -1329,22 +1375,27 @@ async def invoke_harness_agent_stream(
 
                     decision = await wait_for_approval(request_id, timeout=300.0)
                     decision_str = decision.get("decision", "timeout")
+                    decision_reason = decision.get("reason")
+                    if approval_event["tool_input_truncated"] and decision_str in ("approved", "trusted"):
+                        # Nobody saw all of the input, so it can't be approved.
+                        decision_str = "rejected"
+                        decision_reason = _TRUNCATED_DENIAL_REASON
                     logger.info(
                         "HITL approval decision: request_id=%s decision=%s decided_by=%s reason=%s",
-                        request_id, decision_str, decision.get("decided_by"), decision.get("reason"),
+                        request_id, decision_str, decision.get("decided_by"), decision_reason,
                     )
                     yield format_sse_event("approval_resolved", {
                         "request_id": request_id,
                         "status": decision_str,
                         "decided_by": decision.get("decided_by"),
-                        "reason": decision.get("reason"),
+                        "reason": decision_reason,
                     })
 
                     if decision_str == "approved":
                         tool_result_content = json.dumps({"approved": True, "message": "User approved the action."})
                         tool_result_status = "success"
                     else:
-                        reason = decision.get("reason", "User denied the action.")
+                        reason = decision_reason or "User denied the action."
                         tool_result_content = json.dumps({"approved": False, "message": reason})
                         tool_result_status = "error"
 
@@ -1483,16 +1534,17 @@ async def invoke_harness_agent_stream(
         })
 
     except Exception as e:
-        error_detail = str(e)
-        logger.error("Harness invocation failed for agent %s session %s: %s", agent.id, session_id, error_detail)
+        logger.error("Harness invocation %s failed for agent %s session %s: %s",
+                     invocation_id, agent.id, session_id, e)
+        public_detail = public_error_message(e, reference=invocation_id)
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.status = "error"
-        invocation.error_message = error_detail
+        invocation.error_message = public_detail
         session.status = "error"
         db.commit()
-        yield format_sse_event("error", {"message": f"Invocation failed: {error_detail}"})
+        yield format_sse_event("error", {"message": f"Invocation failed: {public_detail}"})
 
 
 @router.post("/{agent_id}/invoke")
@@ -2115,8 +2167,11 @@ async def invoke_agent_websocket(
             except StopAsyncIteration:
                 pass
             except Exception as e:
-                logger.error("WebSocket invocation error: %s", e)
-                await websocket.send_json({"type": "error", "content": str(e)})
+                logger.error("WebSocket invocation error (session %s): %s", session_id, e)
+                await websocket.send_json({
+                    "type": "error",
+                    "content": public_error_message(e, reference=session_id),
+                })
 
             # The first frame was consumed for authentication, so the loop
             # reads the next one here rather than at the top.
@@ -2178,7 +2233,7 @@ def get_agent_token(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to get token from Cognito: {str(e)}",
+            detail=caller_error_detail(e, "Failed to get token from Cognito", logger),
         )
 
 

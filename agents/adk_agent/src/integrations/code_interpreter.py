@@ -1,14 +1,11 @@
 """AgentCore Code Interpreter tools for the ADK agent.
 
-Strands wires this integration through ``strands_tools.code_interpreter
-.AgentCoreCodeInterpreter``, a package that itself depends on the full
-``strands-agents`` SDK — pulling it into this package would defeat the point
-of having a separate, independently-installable framework implementation.
-Instead, this module is a lean, from-scratch wrapper directly against
-``bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`` (the
-underlying SDK client Strands' own wrapper delegates to, already a
-dependency of this package via ``bedrock-agentcore``), replicating the same
-session lifecycle:
+This module is a lean wrapper directly against
+``bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`` (already a
+dependency via ``bedrock-agentcore``), with no dependency on the Strands SDK.
+The Strands agent has its own wrapper with the same six tools
+(``agents/strands_agent/src/integrations/code_interpreter.py``). Session
+lifecycle:
 
 - Sessions are tracked in a module-level cache keyed by session name, so a
   fresh instance in a later invocation (a new object, same long-running
@@ -17,12 +14,16 @@ session lifecycle:
 - A session is auto-created on first use if it doesn't exist yet.
 - Sessions are never proactively stopped (``persist_sessions``-equivalent
   behavior) — they survive across invocations in the same container.
+- A session that has ended (sessions time out, 900 seconds by default) is
+  replaced and the call retried once, with a note to the model that earlier
+  state is gone. Before, every later call failed with "session ... is not
+  active" until the container restarted.
 """
 
 import logging
 import os
 import uuid
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
@@ -34,9 +35,15 @@ from src.config import CodeInterpreterConfig
 logger = logging.getLogger(__name__)
 
 # Module-level cache: session_name -> (aws_session_id, client). Persists
-# across object instances within the same long-running container, matching
-# Strands' AgentCoreCodeInterpreter session-reconnection behavior.
+# across object instances within the same long-running container.
 _session_cache: dict[str, tuple[str, _CodeInterpreterClient]] = {}
+
+# Told to the model when a call had to start a new session, since code that
+# relies on earlier variables or files would otherwise fail confusingly.
+SESSION_RESET_NOTE = (
+    "Note: the previous Code Interpreter session had ended, so a new one was started. "
+    "Variables, imports and files from earlier calls are gone; recreate any you need."
+)
 
 
 class AgentCoreCodeInterpreterTools:
@@ -53,8 +60,7 @@ class AgentCoreCodeInterpreterTools:
     @staticmethod
     def _drain_response(response: dict[str, Any]) -> dict[str, Any]:
         """Consume ``response["stream"]`` (a ``botocore.eventstream.EventStream``,
-        not JSON/Pydantic serializable) into a plain dict, matching Strands'
-        ``AgentCoreCodeInterpreter._create_tool_result`` behavior.
+        not JSON/Pydantic serializable) into a plain dict.
         """
         if "stream" not in response:
             return response
@@ -80,6 +86,31 @@ class AgentCoreCodeInterpreterTools:
         logger.info("Initialized code interpreter session '%s' (id=%s)", target, client.session_id)
         return client
 
+    def _session_is_ready(self, client: _CodeInterpreterClient) -> bool:
+        try:
+            return client.get_session().get("status") == "READY"
+        except Exception as e:
+            logger.info("Code interpreter session check failed: %s", e)
+            return False
+
+    def _run(self, operation: Callable[[_CodeInterpreterClient], dict[str, Any]]) -> dict[str, Any]:
+        """Run one sandbox operation, replacing an ended session once."""
+        client = self._ensure_session(None)
+        try:
+            return operation(client)
+        except Exception:
+            if self._session_is_ready(client):
+                raise
+        logger.warning(
+            "Code interpreter session '%s' (id=%s) has ended; starting a new one",
+            self.default_session, client.session_id,
+        )
+        cached = _session_cache.get(self.default_session)
+        if cached is not None and cached[1] is client:
+            del _session_cache[self.default_session]
+        result = operation(self._ensure_session(None))
+        return {"note": SESSION_RESET_NOTE, **result} if isinstance(result, dict) else result
+
     def prewarm(self) -> None:
         """Pre-warm the default session. Session creation takes 30-60s; calling
         this at container startup means the session is READY before the first
@@ -98,37 +129,35 @@ class AgentCoreCodeInterpreterTools:
             code: str, tool_context: ToolContext, language: str = "python", clear_context: bool = False
         ) -> dict[str, Any]:
             """Execute code in a persistent sandboxed session and return its output."""
-            client = self._ensure_session(None)
-            return self._drain_response(client.execute_code(code=code, language=language, clear_context=clear_context))
+            return self._run(lambda client: self._drain_response(
+                client.execute_code(code=code, language=language, clear_context=clear_context)
+            ))
 
         def code_interpreter_execute_command(command: str, tool_context: ToolContext) -> dict[str, Any]:
             """Execute a shell command in the sandboxed session and return its output."""
-            client = self._ensure_session(None)
-            return self._drain_response(client.execute_command(command=command))
+            return self._run(lambda client: self._drain_response(client.execute_command(command=command)))
 
         def code_interpreter_write_files(
             files: list[dict[str, str]], tool_context: ToolContext
         ) -> dict[str, Any]:
             """Write one or more files into the sandbox. Each entry needs 'path' and 'content'."""
-            client = self._ensure_session(None)
-            return self._drain_response(
+            return self._run(lambda client: self._drain_response(
                 client.upload_files([{"path": f["path"], "content": f["content"]} for f in files])
-            )
+            ))
 
         def code_interpreter_read_files(paths: list[str], tool_context: ToolContext) -> dict[str, Any]:
             """Read one or more files from the sandbox by path."""
-            client = self._ensure_session(None)
-            return client.download_files(paths)
+            return self._run(lambda client: client.download_files(paths))
 
         def code_interpreter_list_files(path: str, tool_context: ToolContext) -> dict[str, Any]:
             """List files in a sandbox directory."""
-            client = self._ensure_session(None)
-            return self._drain_response(client.invoke("listFiles", {"path": path}))
+            # AgentCore reads the directory from directoryPath; given only
+            # "path" it ignores it and lists the sandbox root.
+            return self._run(lambda client: self._drain_response(client.invoke("listFiles", {"directoryPath": path})))
 
         def code_interpreter_remove_files(paths: list[str], tool_context: ToolContext) -> dict[str, Any]:
             """Remove one or more files from the sandbox by path."""
-            client = self._ensure_session(None)
-            return self._drain_response(client.invoke("removeFiles", {"paths": paths}))
+            return self._run(lambda client: self._drain_response(client.invoke("removeFiles", {"paths": paths})))
 
         return [
             FunctionTool(code_interpreter_execute_code),

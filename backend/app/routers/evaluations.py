@@ -44,6 +44,7 @@ from app.services import evaluations as evals
 from app.services.agentcore import invoke_agent
 from app.services.cognito import get_cognito_token
 from app.services.otel import fetch_otel_events, parse_otel_trace_detail
+from app.services.redaction import caller_error_detail, public_aws_error
 from app.services.secrets import get_secret
 from app.services.usage_limits import check_usage_limits, resolve_effective_model_id
 from app.services.model_catalog import get_model_family
@@ -256,12 +257,12 @@ def _agent_target(agent: Agent) -> evals.AgentTarget:
 
 def _aws_error(exc: Exception) -> HTTPException:
     if isinstance(exc, ClientError):
-        code = exc.response.get("Error", {}).get("Code", "ClientError")
-        message = exc.response.get("Error", {}).get("Message", "")
+        code, message = public_aws_error(exc)
+        message = message or ""
         detail = f"AgentCore Evaluations request failed ({code}): {message}"
+        logger.warning(detail)
     else:
-        detail = f"AgentCore Evaluations request failed: {exc}"
-    logger.warning(detail)
+        detail = caller_error_detail(exc, "AgentCore Evaluations request failed", logger)
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
@@ -601,7 +602,7 @@ def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: 
             runtime_model_id=model_id, access_token=access_token,
         ))
     except Exception as exc:
-        return None, str(exc)
+        return None, caller_error_detail(exc, "Failed to invoke agent", logger, include_prefix=False)
     return "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None, None
 
 

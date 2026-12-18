@@ -211,7 +211,7 @@ class TestCodeInterpreterTools(unittest.TestCase):
         list_tool = next(t for t in function_tools if t.name == "code_interpreter_list_files")
 
         list_tool.func(path="/", tool_context=MagicMock())
-        mock_client.invoke.assert_called_once_with("listFiles", {"path": "/"})
+        mock_client.invoke.assert_called_once_with("listFiles", {"directoryPath": "/"})
 
     @patch("src.integrations.code_interpreter._CodeInterpreterClient")
     def test_execute_code_tool_drains_event_stream(self, mock_client_cls: MagicMock) -> None:
@@ -234,6 +234,60 @@ class TestCodeInterpreterTools(unittest.TestCase):
         result = execute_code_tool.func(code="print(1)", tool_context=MagicMock(), language="python")
         self.assertEqual(result, {"content": [{"type": "text", "text": "hi"}]})
         self.assertNotIn("stream", result)
+
+
+def _not_active() -> Exception:
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {"Error": {"Code": "ValidationException", "Message": "Code interpreter session s1 is not active"}},
+        "InvokeCodeInterpreter",
+    )
+
+
+class TestExpiredSessionRecovery(unittest.TestCase):
+    """A timed-out session reports TERMINATED and every call to it fails with
+    "session ... is not active" (observed against AgentCore). The tools start
+    a new session and retry once instead of failing until the container restarts."""
+
+    def setUp(self) -> None:
+        _session_cache.clear()
+
+    def tearDown(self) -> None:
+        _session_cache.clear()
+
+    def _execute_code(self, tools: AgentCoreCodeInterpreterTools):
+        return next(t for t in tools.build_tools() if t.name == "code_interpreter_execute_code")
+
+    @patch("src.integrations.code_interpreter._CodeInterpreterClient")
+    def test_ended_session_is_replaced_and_the_call_retried(self, mock_client_cls: MagicMock) -> None:
+        dead, fresh = MagicMock(session_id="s1"), MagicMock(session_id="s2")
+        dead.execute_code.side_effect = _not_active()
+        dead.get_session.return_value = {"status": "TERMINATED"}
+        fresh.execute_code.return_value = {"content": [{"type": "text", "text": "42"}]}
+        mock_client_cls.side_effect = [dead, fresh]
+
+        tools = AgentCoreCodeInterpreterTools(region="us-east-1")
+        result = self._execute_code(tools).func(code="print(42)", tool_context=MagicMock())
+
+        fresh.start.assert_called_once()
+        fresh.execute_code.assert_called_once_with(code="print(42)", language="python", clear_context=False)
+        self.assertEqual(result["content"], [{"type": "text", "text": "42"}])
+        self.assertIn("previous Code Interpreter session had ended", result["note"])
+        self.assertIs(_session_cache[tools.default_session][1], fresh)
+
+    @patch("src.integrations.code_interpreter._CodeInterpreterClient")
+    def test_an_error_from_a_live_session_is_not_retried(self, mock_client_cls: MagicMock) -> None:
+        live = MagicMock(session_id="s1")
+        live.execute_code.side_effect = RuntimeError("bad request")
+        live.get_session.return_value = {"status": "READY"}
+        mock_client_cls.return_value = live
+
+        tools = AgentCoreCodeInterpreterTools(region="us-east-1")
+        with self.assertRaises(RuntimeError):
+            self._execute_code(tools).func(code="x", tool_context=MagicMock())
+        live.start.assert_called_once()
+        self.assertEqual(live.execute_code.call_count, 1)
 
 
 if __name__ == "__main__":

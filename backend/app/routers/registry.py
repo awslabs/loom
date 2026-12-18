@@ -16,6 +16,7 @@ from app.models.integration import Integration
 from app.models.mcp import McpServer, McpTool
 from app.routers.utils import check_resource_group_access, filter_visible_resources
 from app.services.registry import get_registry_client
+from app.services.redaction import caller_error_detail, public_aws_error
 
 logger = logging.getLogger(__name__)
 
@@ -99,14 +100,16 @@ def _call_registry(fn: Callable[[], T]) -> T:
     try:
         return fn()
     except ClientError as e:
-        error_code = e.response.get("Error", {}).get("Code", "")
-        message = e.response.get("Error", {}).get("Message", str(e))
+        error_code, message = public_aws_error(e)
+        message = message or error_code
         http_status = _AWS_ERROR_STATUS.get(error_code, status.HTTP_502_BAD_GATEWAY)
-        logger.warning("Registry API call failed (%s): %s", error_code, message)
+        logger.warning("Registry API call failed (%s): %s", error_code, e)
         raise HTTPException(status_code=http_status, detail=message) from e
     except BotoCoreError as e:
-        logger.warning("Registry API call failed: %s", e)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=caller_error_detail(e, "Registry API call failed", logger),
+        ) from None
 
 
 def _find_resource_by_record_id(record_id: str, db: Session) -> McpServer | A2aAgent | Agent | None:

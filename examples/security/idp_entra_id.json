@@ -1,0 +1,24 @@
+{
+  "name": "loom-idp-entraid",
+  "provider_type": "entra_id",
+  "issuer_url": "https://login.microsoftonline.com/<entra-tenant-id>/v2.0",
+  "client_id": "<entra-loom-client-id>",
+  "client_type": "public",
+  "scopes": "openid profile email api://<entra-loom-client-id>/login",
+  "audience": "api://<entra-loom-client-id>",
+  "group_claim_path": "roles",
+  "group_mappings": {
+    "<entra-app-role-id-for-t-admin>": "t-admin",
+    "<entra-app-role-id-for-t-user>": "t-user",
+    "<entra-app-role-id-for-g-admins-super>": "g-admins-super",
+    "<entra-app-role-id-for-g-admins-demo>": "g-admins-demo",
+    "<entra-app-role-id-for-g-admins-security>": "g-admins-security",
+    "<entra-app-role-id-for-g-admins-memory>": "g-admins-memory",
+    "<entra-app-role-id-for-g-admins-mcp>": "g-admins-mcp",
+    "<entra-app-role-id-for-g-admins-registry>": "g-admins-registry",
+    "<entra-app-role-id-for-g-admins-a2a>": "g-admins-a2a",
+    "<entra-app-role-id-for-g-users-demo>": "g-users-demo",
+    "<entra-app-role-id-for-g-users-test>": "g-users-test"
+  },
+  "status": "inactive"
+}

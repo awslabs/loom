@@ -1,0 +1,21 @@
+{
+  "deployment_type": "custom",
+  "name": "demo_obo_entraid",
+  "description": "Prototype agent that demonstrates Loom capabilities",
+  "system_prompt": "You are a helpful assistant agent that demonstrates Loom.\n\nAssist the user in understanding the capabilities of Loom\n\nUse a friendly and professional tone, providing concise and accurate responses. If the user requests more follow-up information, provide more detailed responses along with links to websites or resources for the user to conduct additional research and verification.",
+  "model": "us.anthropic.claude-sonnet-5-5",
+  "allowed_models": [
+    "us.anthropic.claude-opus-5-5",
+    "us.openai.gpt-6.2-sol",
+    "us.openai.gpt-6-luna"
+  ],
+  "role": "loom-role-demo",
+  "tags": "demo-user-1",
+  "authorizer": "loom-authorizer-entraid",
+  "mcp_servers": [
+    "utilities-obo-entraid"
+  ],
+  "memories": [
+    "demo_example_1"
+  ]
+}

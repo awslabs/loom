@@ -35,7 +35,6 @@ interface AgentDetailPageProps {
   sessionsLoading: boolean;
   onSelectSession: (sessionId: string) => void;
   onSessionsRefresh: () => void;
-  onRedeploy?: (id: number) => Promise<void>;
   onPatchAgent?: (id: number, updates: { description?: string | null; model_id?: string; allowed_model_ids?: string[] }) => Promise<AgentResponse>;
   onRefreshAgents?: () => void;
   canInvoke?: boolean;
@@ -55,7 +54,6 @@ export function AgentDetailPage({
   sessions,
   onSelectSession,
   onSessionsRefresh,
-  onRedeploy,
   onPatchAgent,
   onRefreshAgents,
   canInvoke = true,
@@ -264,7 +262,7 @@ export function AgentDetailPage({
       {/* Details tab: two-column layout — main config cards + a facts/approval rail */}
       <TabsContent value="details" className="grid grid-cols-1 gap-4 pt-4 lg:grid-cols-[1fr_320px]">
         <div className="flex min-w-0 flex-col gap-4">
-          {isDeployed && <DeploymentPanel agent={agent} onRedeploy={onRedeploy ?? (async () => {})} onPatchAgent={onPatchAgent} />}
+          {isDeployed && <DeploymentPanel agent={agent} onPatchAgent={onPatchAgent} />}
           <ModelsCard agent={agent} onPatchAgent={onPatchAgent} />
           {isDeployed && <GuardrailCard agent={agent} onUpdated={() => onRefreshAgents?.()} />}
           {isDeployed && agent.guardrail && <GuardrailInterventionsCard agentId={agent.id} onOpenSession={onSelectSession} />}
@@ -510,9 +508,22 @@ function resolveRoles(roles: string[] | undefined, groupMappings?: Record<string
   });
 }
 
+/** Hostname of an issuer URL, or "" if it doesn't parse. */
+function issuerHost(iss?: string): string {
+  if (!iss) return "";
+  try {
+    return new URL(iss).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
 function subAnnotation(sub?: string, aud?: string | string[], iss?: string): string | undefined {
   if (!sub) return undefined;
-  if (iss?.includes("okta.com") || iss?.includes("cognito-idp")) {
+  const host = issuerHost(iss);
+  // Okta and Cognito put a per-user identifier in `sub`; compare hosts, not
+  // substrings, so a lookalike issuer isn't labelled as either.
+  if (host === "okta.com" || host.endsWith(".okta.com") || /^cognito-idp\.[a-z0-9-]+\.amazonaws\.com$/.test(host)) {
     return "user identifier";
   }
   const clientId = Array.isArray(aud) ? aud[0] : aud;

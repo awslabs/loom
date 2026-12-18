@@ -10,7 +10,7 @@ import re
 import time
 import urllib.parse
 
-from app.services.redaction import redacted_error
+from app.services.redaction import CallerSafeError, fetch_failure_reason, public_error_message, redact, redacted_error
 from app.services.net_guard import SSRFBlockedError, get_trusted_oauth_hosts, is_trusted_oauth_host, safe_get
 from typing import Any
 
@@ -24,11 +24,16 @@ _BASE_DELAY = 2.0  # seconds
 _UNSAFE_NAME_CHARS = re.compile(r"[^a-zA-Z0-9.-]")
 
 
-class CredentialProviderError(RuntimeError):
-    """A credential provider call failed. Message is scrubbed of the secret."""
+class CredentialProviderError(CallerSafeError, RuntimeError):
+    """A credential provider call failed.
+
+    Caller-safe: the message carries the AWS error code and message (scrubbed
+    of the secret) or a generic reason, never other exception text. The full,
+    scrubbed error is logged where it is raised.
+    """
 
 
-class CredentialProviderNameInUse(Exception):
+class CredentialProviderNameInUse(CallerSafeError):
     """A provider with this name already exists in the account's token vault.
 
     Raised instead of silently updating it. Credential provider names live in
@@ -38,7 +43,7 @@ class CredentialProviderNameInUse(Exception):
     """
 
 
-class UntrustedOAuthDiscovery(ValueError):
+class UntrustedOAuthDiscovery(CallerSafeError, ValueError):
     """An OAuth2 discovery URL, or the token endpoint it names, is not trusted.
 
     AgentCore fetches the discovery document itself and sends the provider's
@@ -79,9 +84,10 @@ def verify_trusted_oauth_discovery(discovery_url: str) -> None:
             f"OAuth2 discovery URL {discovery_url!r} was blocked: {e}"
         ) from None
     except Exception as e:
+        logger.warning("Reading OAuth2 discovery URL %r failed: %r", discovery_url, e)
         raise UntrustedOAuthDiscovery(
             f"Could not read the token endpoint from OAuth2 discovery URL "
-            f"{discovery_url!r}: {e}"
+            f"{discovery_url!r}: {fetch_failure_reason(e)}"
         ) from None
     if (
         not isinstance(token_url, str)
@@ -209,6 +215,7 @@ def create_oauth2_credential_provider(
     )
 
     last_exc: str | None = None
+    last_public: str | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
             response = client.create_oauth2_credential_provider(**kwargs)
@@ -234,6 +241,7 @@ def create_oauth2_credential_provider(
             # it is logged or re-raised. Callers across agents.py log this
             # exception on the deploy path.
             last_exc = redacted_error(e, client_secret)
+            last_public = redact(public_error_message(e), client_secret)
             if attempt < _MAX_RETRIES:
                 delay = _BASE_DELAY * (2 ** attempt)
                 logger.warning(
@@ -249,7 +257,7 @@ def create_oauth2_credential_provider(
                 )
 
     raise CredentialProviderError(
-        f"Credential provider '{name}' creation failed: {last_exc}"
+        f"Credential provider '{name}' creation failed: {last_public}"
     ) from None
 
 
@@ -308,9 +316,10 @@ def create_api_key_credential_provider(
     except CredentialProviderNameInUse:
         raise
     except Exception as e:
+        logger.error("API key credential provider '%s' creation failed: %s", name, redacted_error(e, api_key))
         raise CredentialProviderError(
             f"API key credential provider '{name}' creation failed: "
-            f"{redacted_error(e, api_key)}"
+            f"{redact(public_error_message(e), api_key)}"
         ) from None
 
 

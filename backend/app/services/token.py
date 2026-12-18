@@ -6,6 +6,7 @@ from typing import Any
 
 from app.services.net_guard import get_trusted_oauth_hosts, is_trusted_oauth_host, safe_post
 from app.services.oidc import fetch_discovery
+from app.services.redaction import CallerSafeValueError
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ def get_oauth2_token(
     token_url = disc["token_endpoint"]
 
     if not is_trusted_oauth_host(token_url, get_trusted_oauth_hosts()):
-        raise ValueError(
+        raise CallerSafeValueError(
             f"Refusing to send OAuth2 client credentials to untrusted token endpoint {token_url!r} "
             "(host is not a configured identity provider or authorizer)"
         )

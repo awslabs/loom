@@ -203,15 +203,6 @@ export function useAgents() {
     [fetchAgents],
   );
 
-  const redeployAgent = useCallback(
-    async (id: number) => {
-      const agent = await agentsApi.redeployAgent(id);
-      await fetchAgents();
-      return agent;
-    },
-    [fetchAgents],
-  );
-
   const refreshAgent = useCallback(
     async (id: number) => {
       const agent = await agentsApi.refreshAgent(id);
@@ -247,5 +238,5 @@ export function useAgents() {
     [],
   );
 
-  return { agents, loading, error, deleteStartTimes, updateStartTimes, fetchAgents, registerAgent, deployAgent, deployHarnessAgent, redeployAgent, refreshAgent, patchAgent, deleteAgent };
+  return { agents, loading, error, deleteStartTimes, updateStartTimes, fetchAgents, registerAgent, deployAgent, deployHarnessAgent, refreshAgent, patchAgent, deleteAgent };
 }

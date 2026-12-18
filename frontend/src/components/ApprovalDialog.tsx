@@ -1,9 +1,25 @@
 import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ShieldCheck, ShieldX, Clock, CheckCircle, XCircle } from "lucide-react";
+import { ShieldCheck, ShieldX, Clock, CheckCircle, XCircle, AlertTriangle } from "lucide-react";
 import { submitApprovalDecision } from "@/api/approvals";
 import type { SSEApprovalRequest, SSEApprovalResolved } from "@/api/types";
+import { canApprove, formatInputSize, truncationNotice } from "@/lib/approvals";
+
+/** The tool input, shown in full in a scrollable block so nothing is hidden. */
+function ToolInput({ data }: { data: SSEApprovalRequest }) {
+  if (!data.tool_input_summary) return null;
+  return (
+    <div className="mt-1">
+      {data.tool_input_size != null && (
+        <p className="text-[11px] text-muted-foreground">Input ({formatInputSize(data.tool_input_size)})</p>
+      )}
+      <pre className="mt-0.5 max-h-64 overflow-auto rounded border bg-background/60 p-2 text-xs font-mono text-muted-foreground whitespace-pre-wrap break-all">
+        {data.tool_input_summary}
+      </pre>
+    </div>
+  );
+}
 
 export function ApprovalRequestBubble({
   data,
@@ -29,6 +45,8 @@ export function ApprovalRequestBubble({
   }, [decision]);
 
   const isNotifyOnly = data.approval_mode === "notify_only";
+  const approvable = canApprove(data);
+  const notice = truncationNotice(data);
 
   const handleDecision = async (d: "approved" | "rejected") => {
     setSubmitting(true);
@@ -58,11 +76,7 @@ export function ApprovalRequestBubble({
               <span className="text-muted-foreground ml-1">({data.policy_name})</span>
             )}
           </p>
-          {data.tool_input_summary && (
-            <p className="text-xs text-muted-foreground mt-1 font-mono break-all line-clamp-3">
-              {data.tool_input_summary}
-            </p>
-          )}
+          <ToolInput data={data} />
         </div>
       </div>
     );
@@ -87,9 +101,11 @@ export function ApprovalRequestBubble({
             <span className="text-muted-foreground ml-1">({data.policy_name})</span>
           )}
         </p>
-        {data.tool_input_summary && (
-          <p className="text-xs text-muted-foreground mt-1 font-mono break-all line-clamp-3">
-            {data.tool_input_summary}
+        <ToolInput data={data} />
+        {notice && (
+          <p className="mt-1 flex items-start gap-1 text-xs text-amber-800 dark:text-amber-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px" />
+            {notice}
           </p>
         )}
 
@@ -126,7 +142,8 @@ export function ApprovalRequestBubble({
                 variant="outline"
                 className="h-7 text-xs border-green-300 dark:border-green-700 text-green-700 dark:text-green-400 hover:bg-green-50 dark:hover:bg-green-900/30"
                 onClick={() => void handleDecision("approved")}
-                disabled={submitting}
+                disabled={submitting || !approvable}
+                title={approvable ? undefined : "The full input couldn't be shown, so this can't be approved."}
               >
                 <CheckCircle className="h-3 w-3 mr-1" />
                 Approve

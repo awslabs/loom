@@ -6,12 +6,17 @@ import logging
 from typing import Any
 
 from app.services.net_guard import safe_get
+from app.services.redaction import CallerSafeError, fetch_failure_reason
 
 logger = logging.getLogger(__name__)
 
 
-class OIDCDiscoveryError(Exception):
-    """Raised when OIDC discovery fails."""
+class OIDCDiscoveryError(CallerSafeError):
+    """Raised when OIDC discovery fails.
+
+    Caller-safe: every message names the URL or fields the caller supplied and
+    a fixed reason, never another exception's text.
+    """
 
 
 def require_https_endpoint(field: str, value: str) -> str:
@@ -29,7 +34,9 @@ def require_https_endpoint(field: str, value: str) -> str:
     Scheme-checked here at persist time *and* again before the SPA navigates,
     because rows written before this check existed are still in the database.
     """
-    parsed = urllib.parse.urlparse(value or "")
+    if not isinstance(value, str):
+        raise OIDCDiscoveryError(f"Discovery document field {field!r} must be a string URL")
+    parsed = urllib.parse.urlparse(value)
     if parsed.scheme != "https" or not parsed.netloc:
         raise OIDCDiscoveryError(
             f"Discovery document field {field!r} must be an absolute https:// URL, got "
@@ -59,7 +66,17 @@ def fetch_discovery(issuer_url: str) -> dict[str, Any]:
         resp.raise_for_status()
         doc = json.loads(resp.content.decode())
     except Exception as e:
-        raise OIDCDiscoveryError(f"Failed to fetch discovery document from {url}: {e}") from e
+        # The message reaches API callers (test-discovery, discover), so it
+        # names the kind of failure and nothing from the exception itself:
+        # str(e) of an SSRF block or connection error can describe what an
+        # internal address resolved to. The full error is logged.
+        logger.warning("OIDC discovery fetch from %s failed: %r", url, e)
+        raise OIDCDiscoveryError(
+            f"Failed to fetch discovery document from {url}: {fetch_failure_reason(e)}"
+        ) from None
+
+    if not isinstance(doc, dict):
+        raise OIDCDiscoveryError("The discovery document is not a JSON object")
 
     required_fields = ["jwks_uri", "authorization_endpoint", "token_endpoint"]
     missing = [f for f in required_fields if not doc.get(f)]

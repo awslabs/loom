@@ -1,0 +1,9 @@
+{
+  "name": "demo",
+  "tags": {
+    "loom:application": "demo",
+    "loom:group": "demo",
+    "loom:owner": "demo-admin",
+    "loom:cost.center": "1000"
+  }
+}

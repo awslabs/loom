@@ -67,6 +67,25 @@ class TestSafeGetPost(unittest.TestCase):
             with self.assertRaises(SSRFBlockedError):
                 safe_get("https://evil.example.com/.well-known/openid-configuration")
 
+    def test_block_message_does_not_name_the_resolved_address(self) -> None:
+        """The message reaches API callers (an admin configuring a URL is
+        refused with it), so it must not reveal what a name resolves to
+        inside the network. The address goes to the server log instead."""
+        with patch("socket.getaddrinfo") as mock_resolve:
+            mock_resolve.return_value = [(socket.AF_INET, None, None, None, ("10.1.2.3", 443))]
+            with self.assertLogs("app.services.net_guard", level="WARNING") as logs:
+                with self.assertRaises(SSRFBlockedError) as ctx:
+                    safe_get("https://evil.example.com/.well-known/openid-configuration")
+        self.assertNotIn("10.1.2.3", str(ctx.exception))
+        self.assertIn("'evil.example.com' resolves to a disallowed address", str(ctx.exception))
+        self.assertIn("10.1.2.3", "\n".join(logs.output))
+
+    def test_dns_failure_message_omits_the_resolver_error(self) -> None:
+        with patch("socket.getaddrinfo", side_effect=socket.gaierror(8, "nodename nor servname provided")):
+            with self.assertRaises(SSRFBlockedError) as ctx:
+                safe_get("https://nowhere.example.com/")
+        self.assertEqual(str(ctx.exception), "DNS resolution failed for 'nowhere.example.com'")
+
     def test_rejects_dns_resolution_failure(self) -> None:
         with patch("socket.getaddrinfo", side_effect=socket.gaierror("nope")):
             with self.assertRaises(SSRFBlockedError):
@@ -268,6 +287,25 @@ class TestGetTrustedOauthHosts(unittest.TestCase):
         )
         Base.metadata.create_all(bind=self.engine)
         self.TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
+        from app.services import net_guard
+        net_guard._token_host_cache.clear()
+        self.addCleanup(net_guard._token_host_cache.clear)
+
+    def _discovery_response(self, token_endpoint: object) -> MagicMock:
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"token_endpoint": token_endpoint}
+        return resp
+
+    def _add_authorizer(self, name: str, discovery_url: str) -> None:
+        from app.models.authorizer_config import AuthorizerConfig
+
+        session = self.TestingSessionLocal()
+        try:
+            session.add(AuthorizerConfig(name=name, authorizer_type="cognito", discovery_url=discovery_url))
+            session.commit()
+        finally:
+            session.close()
 
     def test_empty_db_returns_empty_set(self) -> None:
         with patch("app.db.SessionLocal", self.TestingSessionLocal):
@@ -294,9 +332,79 @@ class TestGetTrustedOauthHosts(unittest.TestCase):
         finally:
             session.close()
 
-        with patch("app.db.SessionLocal", self.TestingSessionLocal):
+        disc = self._discovery_response("https://login.microsoftonline.com/tenant/oauth2/v2.0/token")
+        with patch("app.db.SessionLocal", self.TestingSessionLocal), \
+                patch("app.services.net_guard.safe_get", return_value=disc):
             hosts = get_trusted_oauth_hosts()
         self.assertEqual(hosts, {"login.example.com", "login.microsoftonline.com"})
+
+    def test_cognito_authorizer_trusts_pool_domain_token_endpoint(self) -> None:
+        """Cognito serves discovery from cognito-idp.<region>.amazonaws.com but
+        /oauth2/token from the pool's own domain; both must be trusted."""
+        discovery = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc/.well-known/openid-configuration"
+        self._add_authorizer("cognito", discovery)
+        token_url = "https://demo-pool.auth.us-east-1.amazoncognito.com/oauth2/token"
+        with patch("app.db.SessionLocal", self.TestingSessionLocal), \
+                patch("app.services.net_guard.safe_get", return_value=self._discovery_response(token_url)):
+            hosts = get_trusted_oauth_hosts()
+        self.assertEqual(hosts, {
+            "cognito-idp.us-east-1.amazonaws.com",
+            "demo-pool.auth.us-east-1.amazoncognito.com",
+        })
+        self.assertTrue(is_trusted_oauth_host(token_url, hosts))
+        # Another pool's domain under the same Cognito parent is not trusted.
+        self.assertFalse(is_trusted_oauth_host(
+            "https://attacker-pool.auth.us-east-1.amazoncognito.com/oauth2/token", hosts,
+        ))
+
+    def test_identity_provider_stored_token_endpoint_is_trusted(self) -> None:
+        from app.models.identity_provider import IdentityProvider
+
+        session = self.TestingSessionLocal()
+        try:
+            session.add(IdentityProvider(
+                name="cognito-login", provider_type="cognito",
+                issuer_url="https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc",
+                token_endpoint="https://login-pool.auth.us-east-1.amazoncognito.com/oauth2/token",
+                client_id="client",
+            ))
+            session.commit()
+        finally:
+            session.close()
+        with patch("app.db.SessionLocal", self.TestingSessionLocal):
+            hosts = get_trusted_oauth_hosts()
+        self.assertEqual(hosts, {
+            "cognito-idp.us-east-1.amazonaws.com",
+            "login-pool.auth.us-east-1.amazoncognito.com",
+        })
+
+    def test_authorizer_discovery_fetch_failure_adds_only_discovery_host(self) -> None:
+        discovery = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc/.well-known/openid-configuration"
+        self._add_authorizer("cognito", discovery)
+        with patch("app.db.SessionLocal", self.TestingSessionLocal), \
+                patch("app.services.net_guard.safe_get", side_effect=SSRFBlockedError("blocked")):
+            hosts = get_trusted_oauth_hosts()
+        self.assertEqual(hosts, {"cognito-idp.us-east-1.amazonaws.com"})
+
+    def test_authorizer_non_https_token_endpoint_is_not_trusted(self) -> None:
+        discovery = "https://idp.example.com/.well-known/openid-configuration"
+        self._add_authorizer("plain", discovery)
+        disc = self._discovery_response("http://tokens.example.net/oauth2/token")
+        with patch("app.db.SessionLocal", self.TestingSessionLocal), \
+                patch("app.services.net_guard.safe_get", return_value=disc):
+            hosts = get_trusted_oauth_hosts()
+        self.assertEqual(hosts, {"idp.example.com"})
+
+    def test_authorizer_token_endpoint_host_is_cached(self) -> None:
+        discovery = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_abc/.well-known/openid-configuration"
+        self._add_authorizer("cognito", discovery)
+        disc = self._discovery_response("https://demo-pool.auth.us-east-1.amazoncognito.com/oauth2/token")
+        with patch("app.db.SessionLocal", self.TestingSessionLocal), \
+                patch("app.services.net_guard.safe_get", return_value=disc) as mock_get:
+            first = get_trusted_oauth_hosts()
+            second = get_trusted_oauth_hosts()
+        self.assertEqual(first, second)
+        self.assertEqual(mock_get.call_count, 1)
 
     def test_db_failure_fails_closed_to_empty_set(self) -> None:
         with patch("app.db.SessionLocal", side_effect=RuntimeError("db unavailable")):

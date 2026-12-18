@@ -630,6 +630,8 @@ export interface AuthorizerConfigCreateRequest {
   user_client_id?: string;
   user_client_secret?: string;
   user_redirect_uri?: string;
+  /** Resource tags from a tag profile. Must include loom:group. */
+  tags?: Record<string, string>;
 }
 
 export interface AuthorizerConfigUpdateRequest {
@@ -779,6 +781,10 @@ export interface SSEApprovalRequest {
   request_id: string;
   tool_name: string;
   tool_input_summary: string;
+  /** UTF-8 bytes of the full input; null when the agent predates size reporting. */
+  tool_input_size?: number | null;
+  /** True when the summary is only part of the input. Such a request can't be approved. */
+  tool_input_truncated?: boolean;
   policy_name: string;
   policy_type: string;
   approval_mode: string;

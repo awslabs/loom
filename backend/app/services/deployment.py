@@ -17,7 +17,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.services.redaction import CallerSafeError
+
 logger = logging.getLogger(__name__)
+
+
+class ArtifactBuildError(CallerSafeError, RuntimeError):
+    """The agent artifact's dependency install failed.
+
+    Caller-safe: the message is pip's own `ERROR:` lines (which name the
+    package and version that could not be installed), recorded in
+    `agents.status_reason` so the user can see why a deploy failed.
+    """
 
 _AGENTS_DIR = Path(__file__).resolve().parents[3] / "agents"
 AGENT_SOURCE_DIR = _AGENTS_DIR / "strands_agent"  # kept for existing imports/tests; strands is the default framework
@@ -25,6 +36,15 @@ AGENT_SOURCE_DIRS: dict[str, Path] = {
     "strands": _AGENTS_DIR / "strands_agent",
     "adk": _AGENTS_DIR / "adk_agent",
 }
+
+# Wheel platforms the agent artifact installs for. The PYTHON_3_13 direct
+# code runtime runs on Amazon Linux 2023 (glibc 2.34), so manylinux_2_28
+# wheels load. Releases that publish only manylinux_2_28 for aarch64, as
+# Pillow >= 12.3 and litellm >= 1.93 do, carry security fixes that
+# manylinux2014 alone could not install. pip matches --platform exactly, so
+# manylinux2014 stays in the list for the many packages that publish only
+# that tag. Keep in step with each agent's `make lock` target.
+ARTIFACT_PLATFORMS: tuple[str, ...] = ("manylinux_2_28_aarch64", "manylinux2014_aarch64")
 
 
 def _merge_tags(
@@ -148,7 +168,7 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
             "-r", str(requirements),
             "-t", tmp_dir,
             "--quiet",
-            "--platform", "manylinux2014_aarch64",
+            *(arg for platform in ARTIFACT_PLATFORMS for arg in ("--platform", platform)),
             "--only-binary=:all:",
             "--python-version", "3.13",
             "--implementation", "cp",
@@ -157,10 +177,10 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
             subprocess.run(pip_cmd, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as exc:
             # pip's own error lines (e.g. "No matching distribution found for
-            # X==1.2.3" when a pin has no manylinux2014_aarch64 wheel) are the
+            # X==1.2.3" when a pin has no wheel for ARTIFACT_PLATFORMS) are the
             # only useful part of a failure; without them the deploy log just
             # says "returned non-zero exit status 1".
-            raise RuntimeError(
+            raise ArtifactBuildError(
                 f"Dependency install for the {agent_framework} agent artifact failed: "
                 f"{_pip_error_summary(exc.stderr)}"
             ) from exc
@@ -201,35 +221,23 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
 # separate caps that both matter here:
 #   - Per-value: 5000 characters (the API shape's declared max; applies to
 #     any platform version).
-#   - Total payload: AgentCore Runtime V2 enforces a much smaller aggregate
-#     cap across every key+value combined — confirmed from a live error:
-#     "The environment variable payload is 2835 bytes, exceeding the
-#     1536-byte maximum supported for V2 agents." V2 is the default platform
-#     version for every agent now (see platformVersion="V2" in create_runtime/
-#     update_runtime below), so the 1536-byte total is the binding constraint
-#     in practice — AGENT_CONFIG_JSON (system_prompt + integrations) blows
-#     past it on almost any real system prompt, let alone one with an
-#     attached skill folded in. Leave headroom below the documented limit.
-MAX_ENV_VARS_TOTAL_BYTES = 1200
+#   - Total payload: 4000 bytes across every key and value combined, for
+#     direct-code and container runtimes on either platform version. A live
+#     call confirmed it (issue #139): "Environment variables exceed the
+#     maximum size of 4000 bytes. Current size: 5014 bytes." AWS counts the
+#     way env_vars_total_bytes() does. V2 was 1536 bytes for direct code
+#     before AWS raised it.
+# AGENT_CONFIG_JSON (system prompt + integrations) goes inline only if the
+# total fits under this limit, with 10% headroom; otherwise it's baked into
+# the artifact as agent_config.json (bake_config_into_artifact). So the
+# system prompt itself needs no size limit.
+MAX_ENV_VARS_TOTAL_BYTES = 3600
 BAKED_CONFIG_FILENAME = "agent_config.json"
-
-# Guardrail on the user-authored portion of the system prompt specifically
-# (agent_description + behavioral_guidelines + output_expectations — what the
-# "Agent Behavior" textarea in the deploy form actually controls), checked
-# before any AWS work starts. This is deliberately conservative: it reserves
-# ~700 bytes out of the 1200-byte safety target above for the fixed OTEL/
-# workload-identity env vars plus the AGENT_CONFIG_JSON skeleton (model_id,
-# max_tokens, integrations, etc.), which varies per agent but rarely exceeds
-# that. It does NOT cover skill content folded into the prompt later —
-# that's expected to be large and is already handled by baking the config
-# into the artifact (bake_config_into_artifact), not by blocking the deploy.
-MAX_SYSTEM_PROMPT_BYTES = 500
 
 
 def env_vars_total_bytes(env_vars: dict[str, str]) -> int:
-    """Approximate the aggregate size AgentCore counts against the V2
-    environmentVariables payload cap: every key's and value's UTF-8 byte
-    length, summed."""
+    """The size AgentCore counts against the environmentVariables payload
+    limit: every key's and value's UTF-8 byte length, summed."""
     return sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in env_vars.items())
 
 
@@ -453,33 +461,77 @@ def delete_runtime(runtime_id: str, region: str) -> None:
     client.delete_agent_runtime(agentRuntimeId=runtime_id)
 
 
+class _Unset:
+    """Type of UNSET: an update_runtime() argument the caller didn't pass."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _Unset()
+
+# Fields UpdateAgentRuntime accepts that GetAgentRuntime also returns.
+# UpdateAgentRuntime replaces the whole configuration: a field it isn't given
+# is cleared or reset to its default (a live probe in issue #141 lost the
+# description, protocol, env vars and lifecycle that way), so update_runtime()
+# starts from the runtime's current values for all of them.
+_RUNTIME_UPDATE_FIELDS: tuple[str, ...] = (
+    "agentRuntimeArtifact",
+    "roleArn",
+    "networkConfiguration",
+    "description",
+    "authorizerConfiguration",
+    "requestHeaderConfiguration",
+    "protocolConfiguration",
+    "lifecycleConfiguration",
+    "metadataConfiguration",
+    "environmentVariables",
+    "filesystemConfigurations",
+    "capacityProviderConfiguration",
+)
+
+
 def update_runtime(
     runtime_id: str,
-    description: str | None = None,
-    env_vars: dict[str, str] | None = None,
+    description: str | None | _Unset = UNSET,
+    env_vars: dict[str, str] | None | _Unset = UNSET,
     role_arn: str | None = None,
-    authorizer_config: dict[str, Any] | None = None,
+    authorizer_config: dict[str, Any] | None | _Unset = UNSET,
     artifact_bucket: str | None = None,
     artifact_prefix: str | None = None,
     network_mode: str | None = None,
     vpc_subnet_ids: list[str] | None = None,
     vpc_security_group_ids: list[str] | None = None,
-    lifecycle_config: dict | None = None,
+    lifecycle_config: dict | None | _Unset = UNSET,
     region: str = "us-east-1",
 ) -> dict[str, Any]:
     """
-    Update an existing agent runtime.
+    Update an existing agent runtime, keeping whatever the caller doesn't change.
+
+    UpdateAgentRuntime replaces the runtime's whole configuration, so this reads
+    the current one with GetAgentRuntime, applies the caller's changes on top,
+    and sends the result. An argument left out keeps its current value:
+
+    - ``description``, ``env_vars``, ``authorizer_config``, ``lifecycle_config``:
+      leave out (``UNSET``) to keep, pass ``None`` to remove (the runtime then
+      has no description/env vars/authorizer, or the default lifecycle).
+    - ``role_arn``, ``network_mode``: ``None`` keeps the current value; both
+      are required by the API and can't be removed.
+    - The artifact is replaced only when both ``artifact_bucket`` and
+      ``artifact_prefix`` are given.
 
     Args:
         runtime_id: AgentCore Runtime ID to update
-        description: Optional updated description
-        env_vars: Optional updated environment variables
-        role_arn: Optional updated role ARN
-        authorizer_config: Optional authorizer configuration (e.g., {"customJWTAuthorizer": {...}})
-        artifact_bucket: Optional S3 bucket for updated artifact
-        artifact_prefix: Optional S3 key for updated artifact
-        network_mode: Optional updated network mode
-        lifecycle_config: Optional updated lifecycle configuration
+        description: Updated description
+        env_vars: Updated environment variables (replaces the whole map)
+        role_arn: Updated role ARN
+        authorizer_config: Authorizer configuration (e.g., {"customJWTAuthorizer": {...}})
+        artifact_bucket: S3 bucket for an updated artifact
+        artifact_prefix: S3 key for an updated artifact
+        network_mode: Updated network mode
+        vpc_subnet_ids: Subnets, when network_mode is VPC
+        vpc_security_group_ids: Security groups, when network_mode is VPC
+        lifecycle_config: Lifecycle configuration
         region: AWS region name
 
     Note:
@@ -494,16 +546,26 @@ def update_runtime(
     import boto3
 
     client = boto3.client("bedrock-agentcore-control", region_name=region)
+    current = client.get_agent_runtime(agentRuntimeId=runtime_id)
 
-    params: dict[str, Any] = {"agentRuntimeId": runtime_id, "platformVersion": "V2"}
-    if description is not None:
-        params["description"] = description
-    if env_vars is not None:
-        params["environmentVariables"] = env_vars
+    params: dict[str, Any] = {
+        field: current[field] for field in _RUNTIME_UPDATE_FIELDS if current.get(field) not in (None, "", {}, [])
+    }
+
+    def apply(field: str, value: Any) -> None:
+        if isinstance(value, _Unset):
+            return
+        if value is None:
+            params.pop(field, None)
+        else:
+            params[field] = value
+
+    apply("description", description)
+    apply("environmentVariables", env_vars)
+    apply("authorizerConfiguration", authorizer_config)
+    apply("lifecycleConfiguration", lifecycle_config)
     if role_arn is not None:
         params["roleArn"] = role_arn
-    if authorizer_config is not None:
-        params["authorizerConfiguration"] = authorizer_config
     if artifact_bucket and artifact_prefix:
         params["agentRuntimeArtifact"] = {
             "codeConfiguration": {
@@ -525,9 +587,9 @@ def update_runtime(
                 "securityGroups": vpc_security_group_ids or [],
             }
         params["networkConfiguration"] = network_config
-    if lifecycle_config is not None:
-        params["lifecycleConfiguration"] = lifecycle_config
 
+    params["agentRuntimeId"] = runtime_id
+    params["platformVersion"] = "V2"
     return client.update_agent_runtime(**params)
 
 

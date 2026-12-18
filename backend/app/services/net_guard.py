@@ -33,9 +33,13 @@ validation and then redirect to a disallowed address.
 import ipaddress
 import logging
 import socket
+import threading
+import time
 import urllib.parse
 
 import httpx
+
+from app.services.redaction import CallerSafeError
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +48,14 @@ logger = logging.getLogger(__name__)
 _MAX_REDIRECTS = 5
 
 
-class SSRFBlockedError(ValueError):
-    """Raised when a URL is blocked by outbound SSRF protections."""
+class SSRFBlockedError(CallerSafeError, ValueError):
+    """Raised when a URL is blocked by outbound SSRF protections.
+
+    The message reaches API callers (a URL an admin is configuring is refused
+    with it), so it names the host and the kind of refusal but never the
+    address the host resolved to: that would let anyone who can submit a URL
+    map internal DNS. The resolved address is logged instead.
+    """
 
 
 # "This network" — 0.0.0.0/8. Only 0.0.0.0 itself is `is_unspecified`, so the
@@ -138,7 +148,8 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     try:
         infos = socket.getaddrinfo(hostname, None)
     except socket.gaierror as e:
-        raise SSRFBlockedError(f"DNS resolution failed for {hostname!r}: {e}") from e
+        logger.info("SSRF guard: DNS resolution failed for %r: %s", hostname, e)
+        raise SSRFBlockedError(f"DNS resolution failed for {hostname!r}") from None
 
     resolved_ips = {info[4][0] for info in infos}
     if not resolved_ips:
@@ -148,7 +159,8 @@ def _resolve_and_validate(hostname: str, *, allow_private: bool = False) -> str:
     for ip_str in resolved_ips:
         ip = ipaddress.ip_address(ip_str)
         if is_disallowed(ip):
-            raise SSRFBlockedError(f"{hostname!r} resolves to disallowed address {ip_str}")
+            logger.warning("SSRF guard: %r resolves to disallowed address %s", hostname, ip_str)
+            raise SSRFBlockedError(f"{hostname!r} resolves to a disallowed address")
 
     return next(iter(resolved_ips))
 
@@ -177,8 +189,10 @@ def _validate_url(
 
     validated_ip = _resolve_and_validate(parsed.hostname, allow_private=allow_private)
     if https_for_public and parsed.scheme == "http" and ipaddress.ip_address(validated_ip).is_global:
+        logger.warning("SSRF guard: plain http to %r refused; it resolves to public address %s",
+                       parsed.hostname, validated_ip)
         raise SSRFBlockedError(
-            f"{parsed.hostname!r} resolves to public address {validated_ip}; plain http is only "
+            f"{parsed.hostname!r} resolves to a public address; plain http is only "
             "allowed to private addresses"
         )
     return parsed, validated_ip
@@ -334,6 +348,45 @@ def guarded_post(
     )
 
 
+# Token endpoint hosts named by admin-registered authorizer discovery
+# documents, keyed by discovery URL. Only successful lookups are cached; a
+# failed fetch is retried on the next call and contributes nothing meanwhile.
+_TOKEN_HOST_CACHE_TTL_SECONDS = 3600
+_token_host_cache: dict[str, tuple[str, float]] = {}
+_token_host_cache_lock = threading.Lock()
+
+
+def _authorizer_token_endpoint_host(discovery_url: str) -> str | None:
+    """Return the token endpoint host an authorizer's discovery document names.
+
+    Only called for ``AuthorizerConfig.discovery_url`` values, which only a
+    ``security:write`` admin can set. Fails closed: if the document can't be
+    fetched, or its token endpoint isn't HTTPS, the result is None and no
+    host is added.
+    """
+    now = time.monotonic()
+    with _token_host_cache_lock:
+        cached = _token_host_cache.get(discovery_url)
+        if cached and cached[1] > now:
+            return cached[0]
+    try:
+        resp = safe_get(discovery_url, timeout=10)
+        resp.raise_for_status()
+        token_endpoint = resp.json().get("token_endpoint")
+    except Exception as e:
+        logger.warning("Could not read token endpoint from authorizer discovery %s: %s", discovery_url, e)
+        return None
+    if not isinstance(token_endpoint, str):
+        return None
+    parsed = urllib.parse.urlparse(token_endpoint)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    with _token_host_cache_lock:
+        _token_host_cache[discovery_url] = (host, now + _TOKEN_HOST_CACHE_TTL_SECONDS)
+    return host
+
+
 def get_trusted_oauth_hosts() -> set[str]:
     """Hostnames of OAuth2/OIDC providers this deployment has explicitly configured.
 
@@ -360,6 +413,19 @@ def get_trusted_oauth_hosts() -> set[str]:
     downstream IdP for a single MCP server/A2A agent now requires first
     adding it as an Authorizer config (Security tab) — a deliberate one-time
     step, not a regression: see SECURITY.md / SPECIFICATIONS.md.
+
+    Each of those trusted sources contributes its token endpoint host as
+    well as its discovery/issuer host, because some providers serve the two
+    from different hosts. Cognito publishes discovery on the regional,
+    multi-tenant ``cognito-idp.<region>.amazonaws.com`` host but serves
+    ``/oauth2/token`` from the pool's own domain
+    (``<prefix>.auth.<region>.amazoncognito.com``), so trusting only the
+    discovery host rejects every Cognito token exchange. The token endpoint
+    hosts come from the IdP row's stored ``token_endpoint`` and from the
+    discovery document of each admin-registered authorizer, so the trust
+    anchor is unchanged: a resource admin's own well-known URL never adds a
+    host. Hosts are compared exactly, so trusting one pool's domain does not
+    trust another pool's domain.
     """
     from app.db import SessionLocal
     from app.models.authorizer_config import AuthorizerConfig
@@ -369,18 +435,25 @@ def get_trusted_oauth_hosts() -> set[str]:
     try:
         db = SessionLocal()
         try:
-            for (issuer_url,) in db.query(IdentityProvider.issuer_url).all():
-                host = urllib.parse.urlparse(issuer_url).hostname
-                if host:
-                    hosts.add(host.lower())
-            for (discovery_url,) in db.query(AuthorizerConfig.discovery_url).all():
-                if not discovery_url:
-                    continue
-                host = urllib.parse.urlparse(discovery_url).hostname
-                if host:
-                    hosts.add(host.lower())
+            for issuer_url, token_endpoint in db.query(
+                IdentityProvider.issuer_url, IdentityProvider.token_endpoint
+            ).all():
+                for url in (issuer_url, token_endpoint):
+                    host = urllib.parse.urlparse(url or "").hostname
+                    if host:
+                        hosts.add(host.lower())
+            discovery_urls = [
+                url for (url,) in db.query(AuthorizerConfig.discovery_url).all() if url
+            ]
         finally:
             db.close()
+        for discovery_url in discovery_urls:
+            host = urllib.parse.urlparse(discovery_url).hostname
+            if host:
+                hosts.add(host.lower())
+            token_host = _authorizer_token_endpoint_host(discovery_url)
+            if token_host:
+                hosts.add(token_host)
     except Exception:
         # Fail closed, not crashed: if the trust set can't be determined
         # (e.g. a transient DB error), treat it as empty rather than letting

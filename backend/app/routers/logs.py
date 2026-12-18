@@ -17,6 +17,7 @@ from app.models.memory import Memory
 from app.routers.agents import derive_log_group
 
 from app.services.cloudwatch import get_log_events, get_stream_log_events, list_log_streams
+from app.services.redaction import caller_error_detail
 
 
 router = APIRouter(prefix="/api/agents", tags=["logs"])
@@ -134,7 +135,7 @@ def get_log_stream_list(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to list log streams: {str(e)}"
+            detail=caller_error_detail(e, "Failed to list log streams", logger)
         )
 
     return LogStreamsResponse(
@@ -172,7 +173,7 @@ def get_agent_logs(
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to list log streams: {str(e)}"
+                detail=caller_error_detail(e, "Failed to list log streams", logger)
             )
         if not streams:
             return LogResponse(log_group=log_group, log_stream="", events=[])
@@ -195,7 +196,7 @@ def get_agent_logs(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to retrieve logs: {str(e)}"
+            detail=caller_error_detail(e, "Failed to retrieve logs", logger)
         )
 
     # Enforce limit
@@ -240,7 +241,7 @@ def get_session_logs(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to retrieve logs: {str(e)}"
+            detail=caller_error_detail(e, "Failed to retrieve logs", logger)
         )
 
     logger.info(
@@ -383,7 +384,7 @@ def get_vended_logs(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to retrieve vended logs: {str(e)}",
+            detail=caller_error_detail(e, "Failed to retrieve vended logs", logger),
         )
 
     events = events[:limit]

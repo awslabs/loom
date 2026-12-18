@@ -1,0 +1,34 @@
+{
+  "deployment_type": "custom",
+  "name": "demo_support_assistant",
+  "description": "Customer support assistant with PII masking and topic restrictions",
+  "system_prompt": "You are a customer support assistant. Answer questions about orders and accounts. Never give financial or legal advice.",
+  "model": "us.anthropic.claude-sonnet-5-5",
+  "allowed_models": [
+    "us.anthropic.claude-opus-5-5",
+    "us.openai.gpt-6.2-sol",
+    "us.openai.gpt-6-luna"
+  ],
+  "role": "loom-role-demo",
+  "tags": "demo",
+  "memories": [
+    "demo_example_1"
+  ],
+  "guardrail": {
+    "selection": "custom",
+    "config": {
+      "guardrail_id": "<guardrail-id>",
+      "guardrail_arn": "arn:aws:bedrock:us-east-1:111122223333:guardrail/<guardrail-id>",
+      "guardrail_version": "1",
+      "mode": "enforce",
+      "stream_processing_mode": "sync",
+      "redact_history": true,
+      "allowed": [
+        {
+          "guardrail_id": "<guardrail-id>",
+          "guardrail_version": "DRAFT"
+        }
+      ]
+    }
+  }
+}

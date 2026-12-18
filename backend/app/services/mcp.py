@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import urllib.parse
 from typing import Any
 
 from app.services.net_guard import (
@@ -337,7 +338,11 @@ def _get_obo_token(server: Any, user_token: str) -> str | None:
         )
         return None
 
-    is_entra = "login.microsoftonline.com" in server.oauth2_well_known_url
+    # Compare the parsed host: a substring test would treat any URL that
+    # merely contains this name (in its path or another domain) as Entra.
+    is_entra = (
+        urllib.parse.urlparse(server.oauth2_well_known_url or "").hostname or ""
+    ).lower() == "login.microsoftonline.com"
 
     # Decode subject token claims for debugging and audience extraction
     import base64

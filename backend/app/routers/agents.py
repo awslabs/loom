@@ -53,7 +53,6 @@ from app.services.deployment import (
     get_runtime,
     get_runtime_endpoint,
     MAX_ENV_VARS_TOTAL_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES,
     update_runtime,
 )
 from app.services.iam import (
@@ -82,6 +81,7 @@ from app.services.harness import (
     delete_harness as delete_harness_api,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
+from app.services.redaction import caller_error_detail, public_error_message
 from app.services.guardrails import (
     GuardrailError,
     GuardrailSelection,
@@ -886,33 +886,6 @@ def _get_attached_skill_prompt_text(agent_id: int, db: Session) -> str:
     return _SKILLS_HEADING + "\n\n" + "\n\n---\n\n".join(sections)
 
 
-def _validate_system_prompt_size(request: AgentCreateRequest) -> None:
-    """Fail fast, before any AWS work, if the user-authored system prompt
-    alone is big enough to risk blowing CreateAgentRuntime/UpdateAgentRuntime's
-    V2 environmentVariables payload cap — see MAX_SYSTEM_PROMPT_BYTES.
-
-    Deliberately checks only agent_description/behavioral_guidelines/
-    output_expectations (what the deploy form's prompt field controls), not
-    the final system_prompt after skill content is folded in — a large
-    attached skill is expected and already handled by baking the config into
-    the artifact, not by blocking the deploy.
-    """
-    total = (
-        len(_strip_generated_prompt_parts(request.agent_description or "").encode("utf-8"))
-        + len((request.behavioral_guidelines or "").encode("utf-8"))
-        + len((request.output_expectations or "").encode("utf-8"))
-    )
-    if total > MAX_SYSTEM_PROMPT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"System prompt is too large ({total} bytes, limit {MAX_SYSTEM_PROMPT_BYTES}). "
-                "AgentCore Runtime V2 caps the total environmentVariables payload at 1536 bytes, "
-                "and the prompt shares that budget with fixed config and integrations. Shorten it and try again."
-            ),
-        )
-
-
 _CODE_INTERPRETER_PROMPT = (
     "You have a sandboxed code interpreter available. Run code via "
     "the `shell` tool (e.g. write a script and run `python3 script.py`) "
@@ -1091,7 +1064,10 @@ def invoke_model_test(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         logger.exception("Model invoke-test failed for %s", request.model_id)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Model invocation failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=caller_error_detail(e, "Model invocation failed", logger),
+        )
 
     return ModelInvokeTestResponse(
         model_id=request.model_id,
@@ -1203,7 +1179,7 @@ def _register_agent(request: AgentCreateRequest, db: Session, user: UserInfo) ->
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -1320,7 +1296,6 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
     heavy work (credential providers, IAM role, artifact build, runtime creation)
     as a background task so the API returns immediately.
     """
-    _validate_system_prompt_size(request)
     if not request.name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1859,7 +1834,7 @@ def _deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             if ci_future is not None:
                 ci_future.cancel()
@@ -1960,10 +1935,9 @@ def _deploy_agent_background(
         }
         # env_vars (above) is persisted to ConfigEntry as Loom's own record of
         # this agent's config — runtime_env_vars is what actually goes to
-        # CreateAgentRuntime, which (on V2, the default platform version) caps
-        # the *total* environmentVariables payload at 1536 bytes; swap the
-        # inline JSON for a baked-artifact file path when it's too large
-        # (see _config_json_env_var).
+        # CreateAgentRuntime, which caps the *total* environmentVariables
+        # payload at 4000 bytes; swap the inline JSON for a baked-artifact
+        # file path when it's too large (see _config_json_env_var).
         runtime_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         runtime_env_vars.update(_config_json_env_var(config_json, runtime_env_vars, artifact_bucket, artifact_key, region))
 
@@ -2319,7 +2293,7 @@ def _update_deploy_agent_background(
         except Exception as e:
             agent.deployment_status = "failed"
             agent.status = "FAILED"
-            agent.status_reason = f"Artifact build failed: {e}"[:1000]
+            agent.status_reason = caller_error_detail(e, "Artifact build failed", logger)[:1000]
             db.commit()
             logger.error("Failed to build artifact for agent %s: %s", agent.id, e)
             return
@@ -4052,7 +4026,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to describe harness: {str(e)}"
+                detail=caller_error_detail(e, "Failed to describe harness", logger)
             )
 
     try:
@@ -4060,7 +4034,7 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to describe runtime: {str(e)}"
+            detail=caller_error_detail(e, "Failed to describe runtime", logger)
         )
 
     try:
@@ -4109,78 +4083,6 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     return _agent_response(agent, db)
 
 
-@router.post("/{agent_id}/redeploy", response_model=AgentResponse)
-def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scopes("agent:write")), db: Session = Depends(get_db)) -> AgentResponse:
-    """Redeploy an agent with its current code and config."""
-    agent = get_agent_or_404(agent_id, db, user)
-
-    if agent.source != "deploy":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only deployed agents can be redeployed"
-        )
-
-    if not agent.runtime_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agent is missing runtime_id"
-        )
-
-    config_entries = db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id).all()
-    env_vars = {entry.key: entry.value for entry in config_entries if entry.value is not None}
-
-    agent.deployment_status = "deploying"
-    db.commit()
-
-    # This endpoint reuses the existing artifact unchanged — but if the
-    # stored env vars now exceed AgentCore Runtime V2's total environmentVariables
-    # payload cap (e.g. a skill was attached since the last full redeploy), the
-    # artifact needs a fresh rebuild just to bake the config file into it.
-    artifact_bucket: str | None = None
-    artifact_key: str | None = None
-    config_json = env_vars.get("AGENT_CONFIG_JSON")
-    if config_json and env_vars_total_bytes(env_vars) > MAX_ENV_VARS_TOTAL_BYTES:
-        try:
-            artifact_bucket, artifact_key = build_agent_artifact(
-                agent.region, agent_framework=agent.agent_framework or "strands"
-            )
-        except Exception as e:
-            agent.deployment_status = "failed"
-            db.commit()
-            logger.error("Failed to rebuild artifact for oversized config on agent %s: %s", agent.id, e)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Failed to rebuild artifact: {str(e)}"
-            )
-        other_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
-        env_vars = other_env_vars | _config_json_env_var(config_json, other_env_vars, artifact_bucket, artifact_key, agent.region)
-
-    try:
-        response = update_runtime(
-            runtime_id=agent.runtime_id,
-            env_vars=env_vars if env_vars else None,
-            artifact_bucket=artifact_bucket,
-            artifact_prefix=artifact_key,
-            region=agent.region,
-        )
-        agent.deployment_status = "deployed"
-        agent.status = response.get("status", "ACTIVE")
-        agent.deployed_at = datetime.utcnow()
-        agent.last_refreshed_at = datetime.utcnow()
-        db.commit()
-        db.refresh(agent)
-    except Exception as e:
-        agent.deployment_status = "failed"
-        db.commit()
-        logger.error("Failed to redeploy agent %s: %s", agent.id, e)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to redeploy agent: {str(e)}"
-        )
-
-    return _agent_response(agent, db)
-
-
 @router.put("/{agent_id}/redeploy-deploy", response_model=AgentResponse)
 def redeploy_deploy_agent(
     agent_id: int,
@@ -4194,7 +4096,6 @@ def redeploy_deploy_agent(
     Rebuilds the artifact and calls update_agent_runtime in-place so the
     existing runtime ID and ARN are preserved.
     """
-    _validate_system_prompt_size(request)
     agent = get_agent_or_404(agent_id, db, user)
 
     if agent.source != "deploy":
@@ -4729,7 +4630,7 @@ def get_guardrail_interventions(
         logger.warning("Guardrail intervention query failed for agent %s: %s", agent_id, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Unable to query guardrail interventions: {exc}",
+            detail=caller_error_detail(exc, "Unable to query guardrail interventions", logger),
         ) from exc
     return GuardrailInterventionsResponse(interventions=records)
 
@@ -4948,7 +4849,7 @@ def patch_agent(
         agent.description = request.description
         if agent.runtime_id and agent.source == "deploy":
             try:
-                update_runtime(agent.runtime_id, description=request.description or "")
+                update_runtime(agent.runtime_id, description=request.description or None, region=agent.region)
             except Exception:
                 logger.warning("Failed to propagate description to AgentCore for agent %s", agent_id, exc_info=True)
     if "model_id" in request.model_fields_set and request.model_id is not None:
@@ -5428,7 +5329,7 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="ACPS client is not configured in this environment",
-            error=str(e),
+            error=public_error_message(e),
         )
 
     try:
@@ -5476,5 +5377,5 @@ def test_obo_exchange(
         return TestOboResponse(
             success=False,
             message="OBO token exchange failed",
-            error=str(e),
+            error=public_error_message(e),
         )

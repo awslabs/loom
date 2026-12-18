@@ -1,0 +1,15 @@
+{
+  "name": "utilities-obo-okta",
+  "description": "Utilities MCP server (direct runtime, supports elicitation, supports obo via Okta)",
+  "endpoint_url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A111122223333%3Aruntime%2F%3Cutilities-okta-mcp-runtime-id%3E/invocations?qualifier=DEFAULT",
+  "transport_type": "streamable_http",
+  "auth_type": "oauth2",
+  "oauth2_well_known_url": "https://<your-okta-domain>/oauth2/<authorization-server-id>/.well-known/openid-configuration",
+  "oauth2_client_id": "<okta-mcp-client-id>",
+  "oauth2_client_secret": "<okta-mcp-client-secret>",
+  "oauth2_scopes": "mcp:invoke",
+  "delegation_mode": "obo",
+  "obo_grant_type": "TOKEN_EXCHANGE",
+  "oauth2_audience": "loom",
+  "supports_elicitation": true
+}

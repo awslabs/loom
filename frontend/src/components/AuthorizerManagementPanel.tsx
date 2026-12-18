@@ -18,12 +18,13 @@ import { sortRows } from "@/components/SortableTableHead";
 import { JsonConfigSection } from "@/components/JsonConfigSection";
 import { useAuthorizerConfigs } from "@/hooks/useSecurity";
 import { listCognitoPools, listAuthorizerCredentials, createAuthorizerCredential, deleteAuthorizerCredential } from "@/api/security";
+import * as settingsApi from "@/api/settings";
 import { Badge } from "@/components/ui/badge";
 import { Pencil, Trash2, Plus, Key } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { trackAction } from "@/api/audit";
-import type { CognitoPool, AuthorizerCredential } from "@/api/types";
+import type { CognitoPool, AuthorizerCredential, TagProfile } from "@/api/types";
 
 const AUTHORIZER_TYPE_LABELS: Record<string, string> = {
   cognito: "AMAZON COGNITO",
@@ -174,6 +175,15 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
   const [formUserClientSecret, setFormUserClientSecret] = useState("");
   const [formUserRedirectUri, setFormUserRedirectUri] = useState("");
 
+  // The API requires a loom:group tag on create, and only accepts tags on
+  // create, so the profile picker appears on the add form only (as for roles).
+  const [tagProfiles, setTagProfiles] = useState<TagProfile[]>([]);
+  const [selectedProfileId, setSelectedProfileId] = useState("");
+
+  useEffect(() => {
+    void settingsApi.listTagProfiles().then(setTagProfiles).catch(() => {});
+  }, []);
+
   const fetchPools = () => {
     setPoolsLoading(true);
     listCognitoPools()
@@ -209,12 +219,14 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
     setFormUserClientId("");
     setFormUserClientSecret("");
     setFormUserRedirectUri("");
+    setSelectedProfileId("");
   };
 
   const handleCreate = async () => {
-    if (!formName.trim()) return;
+    if (!formName.trim() || !selectedProfileId) return;
     setSubmitting(true);
     try {
+      const profile = tagProfiles.find((p) => p.id.toString() === selectedProfileId);
       if (user && browserSessionId) trackAction(user.username ?? user.sub, browserSessionId, 'security', 'add_authorizer', formName.trim());
       await createConfig({
         name: formName.trim(),
@@ -227,6 +239,7 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
         user_client_id: formUserClientId || undefined,
         user_client_secret: formUserClientSecret || undefined,
         user_redirect_uri: formUserRedirectUri || undefined,
+        tags: profile?.tags ?? {},
       });
       resetForm();
       setShowAddForm(false);
@@ -307,6 +320,16 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
   const handleJsonApply = (json: string): string | null => {
     try {
       const obj = JSON.parse(json);
+      // "tags" names a tag profile, as in the memory manifest. Tags are set on
+      // create only, so an edit ignores it.
+      let profileId: string | null = null;
+      if (obj.tags && editingId === null) {
+        if (typeof obj.tags !== "string") return '"tags" must be the name of a tag profile.';
+        const match = tagProfiles.find((p) => p.name === obj.tags);
+        if (!match) return `Unknown tag profile "${obj.tags}".`;
+        profileId = match.id.toString();
+      }
+      if (profileId) setSelectedProfileId(profileId);
       if (obj.name) setFormName(obj.name);
       if (obj.authorizer_type) setFormType(obj.authorizer_type);
       if (obj.pool_id) setFormPoolId(obj.pool_id);
@@ -324,6 +347,7 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
   };
 
   const handleJsonExport = (): string => {
+    const profile = tagProfiles.find((p) => p.id.toString() === selectedProfileId);
     return JSON.stringify({
       name: formName || undefined,
       authorizer_type: formType,
@@ -334,6 +358,7 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
       allowed_scopes: formAllowedScopes.length > 0 ? formAllowedScopes : undefined,
       user_client_id: formUserClientId || undefined,
       user_redirect_uri: formUserRedirectUri || undefined,
+      tags: profile?.name,
     }, null, 2);
   };
 
@@ -342,7 +367,7 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
       <JsonConfigSection
         onApply={handleJsonApply}
         onExport={handleJsonExport}
-        placeholder='{"name": "my-cognito", "authorizer_type": "cognito", "pool_id": "us-east-1_xxx", ...}'
+        placeholder='{"name": "my-cognito", "authorizer_type": "cognito", "pool_id": "us-east-1_xxx", "tags": "my-tag-profile", ...}'
       />
       <div className="flex gap-3">
         <div className="w-[30%] min-w-0">
@@ -374,6 +399,17 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
                 placeholder="Search for a pool..."
               />
             )}
+          </div>
+        )}
+        {!isEdit && (
+          <div className="w-[20%] min-w-0">
+            <label className="text-xs text-muted-foreground">Tag Profile</label>
+            <SearchableSelect
+              options={tagProfiles.map((p) => ({ value: p.id.toString(), label: p.name }))}
+              value={selectedProfileId}
+              onValueChange={setSelectedProfileId}
+              placeholder="Tag profile (required)"
+            />
           </div>
         )}
       </div>
@@ -421,7 +457,7 @@ export function AuthorizerManagementPanel({ readOnly, onCountChange }: { readOnl
         </div>
       </div>
       <div className="flex gap-2">
-        <Button size="sm" className="min-w-[120px]" onClick={() => isEdit && id ? handleUpdate(id) : handleCreate()} disabled={submitting || !formName.trim()}>
+        <Button size="sm" className="min-w-[120px]" onClick={() => isEdit && id ? handleUpdate(id) : handleCreate()} disabled={submitting || !formName.trim() || (!isEdit && !selectedProfileId)}>
           {submitting ? "Saving..." : isEdit ? "Save" : "Create"}
         </Button>
         <Button size="sm" variant="ghost" onClick={() => { isEdit ? setEditingId(null) : setShowAddForm(false); resetForm(); }}>

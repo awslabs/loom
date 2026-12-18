@@ -43,6 +43,7 @@ from mcp.types import ElicitResult
 from src.config import AgentConfig, GuardrailConfig, MCPServerConfig, AuthConfig, load_config
 from src.agent import _build_model, attach_mcp_tools, build_agent
 from src.integrations.approval import NON_INTERACTIVE_STATE_KEY, ApprovalHook
+from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -77,7 +78,7 @@ _default_model: Model | None = None
 # overrides keep the guardrail.
 _model_cache: dict[tuple[Any, ...], Model] = {}
 _approval_hook: ApprovalHook | None = None
-_code_interpreter = None  # AgentCoreCodeInterpreter instance for pre-warm
+_code_interpreter: AgentCoreCodeInterpreterTools | None = None  # pre-warmed at cold start
 
 # Elicitation bridge state (persists across HTTP invocations on same container)
 # When a tool calls ctx.elicit(), the agent task blocks. The HTTP response ends
@@ -89,19 +90,17 @@ _elicit_queues: dict[str, asyncio.Queue] = {}  # session_id -> event queue from 
 _agent_tasks: dict[str, asyncio.Task] = {}  # session_id -> background agent task
 
 
-def _prewarm_code_interpreter(ci) -> None:
+def _prewarm_code_interpreter(ci: AgentCoreCodeInterpreterTools) -> None:
     """Pre-warm the code interpreter session in a background thread.
 
-    Session creation takes 30-60s. Calling _ensure_session here at container
-    startup means the session is READY before the first tool invocation arrives,
-    avoiding the AgentCore Runtime HTTP streaming timeout.
+    Session creation takes 30-60s. Starting it at container startup means the
+    session is READY before the first tool invocation arrives, avoiding the
+    AgentCore Runtime HTTP streaming timeout. ``prewarm()`` logs and swallows
+    its own failures; the session is then created on first use.
     """
-    try:
-        logger.info("Pre-warming code interpreter session in background thread")
-        ci._ensure_session(None)
-        logger.info("Code interpreter session pre-warm complete")
-    except Exception as e:
-        logger.warning("Code interpreter pre-warm failed: %s. Session will be created on first use.", e)
+    logger.info("Pre-warming code interpreter session in background thread")
+    ci.prewarm()
+    logger.info("Code interpreter session pre-warm finished")
 
 
 def _get_agent():

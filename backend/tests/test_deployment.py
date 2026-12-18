@@ -74,6 +74,22 @@ class TestPipErrorSurfacing(unittest.TestCase):
             build_agent_artifact("us-east-1")
         self.assertTrue(mock_run.call_args.kwargs["text"])
 
+    @patch("app.services.deployment.shutil.copytree")
+    @patch("app.services.deployment.subprocess.run")
+    @patch.dict(os.environ, {"LOOM_ARTIFACT_BUCKET": "my-bucket"})
+    def test_build_installs_for_manylinux_2_28_and_2014(self, mock_run: MagicMock, _copytree: MagicMock) -> None:
+        """pip matches --platform exactly, so dropping manylinux2014 would break
+        every package that publishes only that tag, and dropping manylinux_2_28
+        would put Pillow/litellm security releases out of reach again."""
+        import subprocess
+        mock_run.side_effect = subprocess.CalledProcessError(1, ["pip"], stderr="ERROR: stop\n")
+        with self.assertRaises(RuntimeError):
+            build_agent_artifact("us-east-1")
+        args = mock_run.call_args.args[0]
+        platforms = [args[i + 1] for i, arg in enumerate(args) if arg == "--platform"]
+        self.assertEqual(platforms, ["manylinux_2_28_aarch64", "manylinux2014_aarch64"])
+        self.assertIn("--only-binary=:all:", args)
+
 
 class TestCreateRuntime(unittest.TestCase):
     """Test cases for create_runtime function."""
@@ -330,15 +346,56 @@ class TestCreateRuntimeVpc(unittest.TestCase):
         self.assertNotIn("networkModeConfig", net)
 
 
+# A GetAgentRuntime response: every updatable field set to a non-default value,
+# plus the read-only fields UpdateAgentRuntime doesn't accept.
+_CURRENT_RUNTIME: dict = {
+    "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-123",
+    "agentRuntimeName": "current_agent",
+    "agentRuntimeId": "rt-123",
+    "agentRuntimeVersion": "3",
+    "status": "READY",
+    "createdAt": "2026-12-01T00:00:00Z",
+    "lastUpdatedAt": "2026-12-02T00:00:00Z",
+    "workloadIdentityDetails": {"workloadIdentityArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:workload-identity/x"},
+    "platformVersion": "V2",
+    "ResponseMetadata": {"HTTPStatusCode": 200},
+    "agentRuntimeArtifact": {"codeConfiguration": {
+        "code": {"s3": {"bucket": "old-bucket", "prefix": "loom-artifacts/strands_agent/1/agent.zip"}},
+        "runtime": "PYTHON_3_13",
+        "entryPoint": ["opentelemetry-instrument", "src/handler.py"],
+    }},
+    "roleArn": "arn:aws:iam::123456789012:role/old-role",
+    "networkConfiguration": {"networkMode": "PUBLIC"},
+    "description": "old description",
+    "protocolConfiguration": {"serverProtocol": "MCP"},
+    "environmentVariables": {"AGENT_CONFIG_JSON": "{}", "AWS_REGION": "us-east-1"},
+    "authorizerConfiguration": {"customJWTAuthorizer": {"discoveryUrl": "https://idp.example.com/.well-known/openid-configuration"}},
+    "lifecycleConfiguration": {"idleRuntimeSessionTimeout": 300, "maxLifetime": 3600},
+    "requestHeaderConfiguration": {"requestHeaderAllowlist": ["X-Custom"]},
+}
+_UPDATABLE = {
+    "agentRuntimeArtifact", "roleArn", "networkConfiguration", "description", "authorizerConfiguration",
+    "requestHeaderConfiguration", "protocolConfiguration", "lifecycleConfiguration", "metadataConfiguration",
+    "environmentVariables", "filesystemConfigurations", "capacityProviderConfiguration",
+}
+
+
+def _runtime_client(**overrides: object) -> MagicMock:
+    """A control-plane client whose GetAgentRuntime returns _CURRENT_RUNTIME."""
+    client = MagicMock()
+    client.get_agent_runtime.return_value = {**_CURRENT_RUNTIME, **overrides}
+    client.update_agent_runtime.return_value = {"status": "UPDATING"}
+    return client
+
+
 class TestUpdateRuntimeVpc(unittest.TestCase):
     """Test VPC configuration in update_runtime."""
 
     @patch("boto3.client")
     def test_update_runtime_vpc_mode_passes_subnet_and_sg(self, mock_boto_client: MagicMock) -> None:
         """Updating to VPC mode should include subnet and SG IDs."""
-        mock_client = MagicMock()
+        mock_client = _runtime_client()
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
 
         update_runtime(
             runtime_id="rt-123",
@@ -356,33 +413,29 @@ class TestUpdateRuntimeVpc(unittest.TestCase):
 
     @patch("boto3.client")
     def test_update_runtime_public_mode_no_vpc_fields(self, mock_boto_client: MagicMock) -> None:
-        """Updating to PUBLIC mode should not include VPC fields."""
-        mock_client = MagicMock()
+        """Updating from VPC to PUBLIC mode drops the VPC fields."""
+        mock_client = _runtime_client(networkConfiguration={
+            "networkMode": "VPC",
+            "networkModeConfig": {"subnets": ["subnet-old"], "securityGroups": ["sg-old"]},
+        })
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
 
-        update_runtime(
-            runtime_id="rt-123",
-            network_mode="PUBLIC",
-            region="us-east-1",
-        )
+        update_runtime(runtime_id="rt-123", network_mode="PUBLIC", region="us-east-1")
 
-        call_kwargs = mock_client.update_agent_runtime.call_args[1]
-        net = call_kwargs["networkConfiguration"]
-        self.assertEqual(net["networkMode"], "PUBLIC")
-        self.assertNotIn("networkModeConfig", net)
+        net = mock_client.update_agent_runtime.call_args[1]["networkConfiguration"]
+        self.assertEqual(net, {"networkMode": "PUBLIC"})
 
     @patch("boto3.client")
-    def test_update_runtime_no_network_mode_omits_network_config(self, mock_boto_client: MagicMock) -> None:
-        """Omitting network_mode should not include networkConfiguration at all."""
-        mock_client = MagicMock()
+    def test_update_runtime_no_network_mode_keeps_current_network(self, mock_boto_client: MagicMock) -> None:
+        """networkConfiguration is required by the API, so leaving network_mode
+        out sends the runtime's current network configuration."""
+        vpc = {"networkMode": "VPC", "networkModeConfig": {"subnets": ["subnet-a"], "securityGroups": ["sg-a"]}}
+        mock_client = _runtime_client(networkConfiguration=vpc)
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
 
         update_runtime(runtime_id="rt-123", region="us-east-1")
 
-        call_kwargs = mock_client.update_agent_runtime.call_args[1]
-        self.assertNotIn("networkConfiguration", call_kwargs)
+        self.assertEqual(mock_client.update_agent_runtime.call_args[1]["networkConfiguration"], vpc)
 
 
 class TestAgentModelVpc(unittest.TestCase):
@@ -428,56 +481,129 @@ class TestAgentModelVpc(unittest.TestCase):
 
 
 class TestUpdateRuntime(unittest.TestCase):
-    """Test cases for update_runtime function."""
+    """update_runtime merges the caller's changes into the runtime's current
+    configuration: UpdateAgentRuntime replaces the whole configuration and
+    clears or resets anything it isn't given (issue #141)."""
 
     @patch("boto3.client")
-    def test_update_runtime_with_env_vars(self, mock_boto_client: MagicMock) -> None:
-        """Test updating runtime with new env vars."""
-        mock_client = MagicMock()
+    def test_description_only_update_keeps_everything_else(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
 
-        result = update_runtime(
-            runtime_id="rt-123",
-            env_vars={"KEY": "new_value"},
-            region="us-east-1",
-        )
+        result = update_runtime(runtime_id="rt-123", description="new description", region="us-east-1")
 
+        mock_client.get_agent_runtime.assert_called_once_with(agentRuntimeId="rt-123")
         call_kwargs = mock_client.update_agent_runtime.call_args[1]
-        self.assertEqual(call_kwargs["agentRuntimeId"], "rt-123")
-        self.assertEqual(call_kwargs["environmentVariables"], {"KEY": "new_value"})
-        self.assertEqual(call_kwargs["platformVersion"], "V2")
+        expected = {k: v for k, v in _CURRENT_RUNTIME.items() if k in _UPDATABLE}
+        expected.update(agentRuntimeId="rt-123", description="new description", platformVersion="V2")
+        self.assertEqual(call_kwargs, expected)
         self.assertEqual(result["status"], "UPDATING")
 
     @patch("boto3.client")
-    def test_update_runtime_no_env_vars(self, mock_boto_client: MagicMock) -> None:
-        """Test updating runtime without env vars."""
-        mock_client = MagicMock()
+    def test_read_only_fields_are_not_sent(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
 
         update_runtime(runtime_id="rt-123", region="us-east-1")
 
         call_kwargs = mock_client.update_agent_runtime.call_args[1]
-        self.assertEqual(call_kwargs["agentRuntimeId"], "rt-123")
-        self.assertNotIn("environmentVariables", call_kwargs)
-        self.assertEqual(call_kwargs["platformVersion"], "V2")
+        for field in ("agentRuntimeArn", "agentRuntimeName", "agentRuntimeVersion", "status",
+                      "createdAt", "lastUpdatedAt", "workloadIdentityDetails", "ResponseMetadata"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, call_kwargs)
 
     @patch("boto3.client")
-    def test_update_runtime_with_role_arn(self, mock_boto_client: MagicMock) -> None:
-        """Test updating runtime with a new role ARN."""
-        mock_client = MagicMock()
+    def test_required_fields_are_always_sent(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
         mock_boto_client.return_value = mock_client
-        mock_client.update_agent_runtime.return_value = {"status": "UPDATING"}
+
+        update_runtime(runtime_id="rt-123", region="us-east-1")
+
+        call_kwargs = mock_client.update_agent_runtime.call_args[1]
+        self.assertEqual(call_kwargs["agentRuntimeArtifact"], _CURRENT_RUNTIME["agentRuntimeArtifact"])
+        self.assertEqual(call_kwargs["roleArn"], _CURRENT_RUNTIME["roleArn"])
+        self.assertEqual(call_kwargs["networkConfiguration"], _CURRENT_RUNTIME["networkConfiguration"])
+
+    @patch("boto3.client")
+    def test_env_vars_replace_the_whole_map(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
+        mock_boto_client.return_value = mock_client
+
+        update_runtime(runtime_id="rt-123", env_vars={"KEY": "new_value"}, region="us-east-1")
+
+        call_kwargs = mock_client.update_agent_runtime.call_args[1]
+        self.assertEqual(call_kwargs["environmentVariables"], {"KEY": "new_value"})
+        self.assertEqual(call_kwargs["protocolConfiguration"], {"serverProtocol": "MCP"})
+
+    @patch("boto3.client")
+    def test_none_removes_an_optional_field(self, mock_boto_client: MagicMock) -> None:
+        """A full edit that drops the authorizer or the lifecycle settings
+        passes None, which removes them instead of keeping the old ones."""
+        mock_client = _runtime_client()
+        mock_boto_client.return_value = mock_client
+
+        update_runtime(
+            runtime_id="rt-123", description=None, env_vars=None,
+            authorizer_config=None, lifecycle_config=None, region="us-east-1",
+        )
+
+        call_kwargs = mock_client.update_agent_runtime.call_args[1]
+        for field in ("description", "environmentVariables", "authorizerConfiguration", "lifecycleConfiguration"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, call_kwargs)
+        self.assertEqual(call_kwargs["protocolConfiguration"], {"serverProtocol": "MCP"})
+
+    @patch("boto3.client")
+    def test_role_and_artifact_are_replaced_when_given(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
+        mock_boto_client.return_value = mock_client
 
         update_runtime(
             runtime_id="rt-123",
             role_arn="arn:aws:iam::123:role/new-role",
+            artifact_bucket="new-bucket",
+            artifact_prefix="loom-artifacts/strands_agent/2/agent.zip",
             region="us-east-1",
         )
 
         call_kwargs = mock_client.update_agent_runtime.call_args[1]
         self.assertEqual(call_kwargs["roleArn"], "arn:aws:iam::123:role/new-role")
+        self.assertEqual(
+            call_kwargs["agentRuntimeArtifact"]["codeConfiguration"]["code"]["s3"],
+            {"bucket": "new-bucket", "prefix": "loom-artifacts/strands_agent/2/agent.zip"},
+        )
+
+    @patch("boto3.client")
+    def test_artifact_needs_both_bucket_and_prefix(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
+        mock_boto_client.return_value = mock_client
+
+        update_runtime(runtime_id="rt-123", artifact_bucket="new-bucket", region="us-east-1")
+
+        call_kwargs = mock_client.update_agent_runtime.call_args[1]
+        self.assertEqual(call_kwargs["agentRuntimeArtifact"], _CURRENT_RUNTIME["agentRuntimeArtifact"])
+
+    @patch("boto3.client")
+    def test_empty_current_values_are_not_sent(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client(description="", environmentVariables={}, filesystemConfigurations=[])
+        mock_boto_client.return_value = mock_client
+
+        update_runtime(runtime_id="rt-123", region="us-east-1")
+
+        call_kwargs = mock_client.update_agent_runtime.call_args[1]
+        for field in ("description", "environmentVariables", "filesystemConfigurations"):
+            with self.subTest(field=field):
+                self.assertNotIn(field, call_kwargs)
+
+    @patch("boto3.client")
+    def test_get_failure_propagates_without_updating(self, mock_boto_client: MagicMock) -> None:
+        mock_client = _runtime_client()
+        mock_client.get_agent_runtime.side_effect = RuntimeError("not found")
+        mock_boto_client.return_value = mock_client
+
+        with self.assertRaises(RuntimeError):
+            update_runtime(runtime_id="rt-123", description="x", region="us-east-1")
+        mock_client.update_agent_runtime.assert_not_called()
 
 
 class TestValidateConfigValues(unittest.TestCase):

@@ -781,6 +781,7 @@ export interface SSESessionStart {
   run_limits_clamped?: RunLimitName[];
   /** Managed agents: the allowed tools this run was sent with. */
   allowed_tools?: string[];
+  usage_warnings?: string[];
 }
 
 /** A run limit ended the agent's loop before it finished (issue #97). */
@@ -872,6 +873,22 @@ export interface ApprovalPolicy {
   agent_scope: Record<string, unknown>;
   approval_cache_ttl: number;
   enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface UsageLimit {
+  id: number;
+  name: string;
+  scope: { type: "user"; username: string } | { type: "group"; group: string };
+  target: { type: "all" } | { type: "model"; model_id: string } | { type: "family"; family: string };
+  measure: "tokens" | "budget";
+  threshold: number;
+  window: "daily" | "weekly" | "monthly" | "rolling";
+  enforcement: "warn" | "block";
+  enabled: boolean;
+  cached_usage: number | null;
+  cached_usage_updated_at: string | null;
   created_at: string | null;
   updated_at: string | null;
 }

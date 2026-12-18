@@ -15,6 +15,7 @@ evaluates this agent before reading its results log group, so a caller can
 never point it at an arbitrary log group.
 """
 
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +47,8 @@ from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.redaction import caller_error_detail, public_aws_error
 from app.services.secrets import get_secret
 from app.services.token_usage import UsageCollector, UsageResult, apply_usage, find_model_pricing, price_usage
+from app.services.usage_limits import check_usage_limits, resolve_effective_model_id
+from app.services.model_catalog import get_model_family
 
 logger = logging.getLogger(__name__)
 
@@ -619,7 +622,8 @@ def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: 
 
 def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
                        response: str | None, username: str | None,
-                       usage: UsageCollector | None = None, model_id: str | None = None) -> None:
+                       usage: UsageCollector | None = None, model_id: str | None = None,
+                       groups: list[str] | None = None) -> None:
     """Record a test-case invocation as a real session/invocation.
 
     Test-case runs invoke the agent through the service layer directly rather
@@ -636,10 +640,12 @@ def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
     db.add(InvocationSession(
         agent_id=agent_id, session_id=session_id, qualifier="DEFAULT",
         status="complete", created_at=datetime.utcnow(), user_id=username,
+        groups=json.dumps(groups or []),
     ))
     invocation = Invocation(
         session_id=session_id, invocation_id=str(uuid4()), status="complete", model_id=model_id,
         prompt_text=prompt, response_text=response, created_at=datetime.utcnow(),
+        model_family=get_model_family(model_id) if model_id else None,
     )
     if usage is not None and usage.measured_legs:
         total = usage.total()
@@ -798,11 +804,26 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
         with ThreadPoolExecutor(max_workers=_BATCH_WORKERS) as pool:
             rows = _existing_runs(db, work)
             work = [i for i in work if i.run_id in rows]
+            allowed_work = []
             for item in work:
                 if item.prompt is not None:
+                    eff_m = resolve_effective_model_id(agent, item.model_id)
+                    decision = check_usage_limits(db, user.username, user.groups or [], eff_m)
+                    if decision.enforcement == "block":
+                        _fail_run(
+                            db,
+                            rows[item.run_id],
+                            f"Usage limit '{decision.limit_name}' exceeded "
+                            f"({decision.current_usage}/{decision.threshold} {decision.measure})",
+                        )
+                        continue
                     rows[item.run_id].status = "INVOKING"
+                    allowed_work.append(item)
+                else:
+                    allowed_work.append(item)
+            work = allowed_work
             db.commit()
-            invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, i.model_id,
+            invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, resolve_effective_model_id(agent, i.model_id),
                                              access_token, allowed_models)
                        for i in work if i.prompt is not None}
             rows = _existing_runs(db, work)
@@ -816,7 +837,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
                         _fail_run(db, rows[item.run_id], f"Failed to invoke agent: {error}")
                         continue
                     _record_invocation(db, agent_id, item.session_id, item.prompt, response, user.username,
-                                       usage, item.model_id or default_model)
+                                       usage, item.model_id or default_model, groups=user.groups)
                 if item.run_id in rows:
                     live.append(item)
 
@@ -942,9 +963,20 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
         if prompt is not None:
             if stopped():
                 return
+            eff_model_id = resolve_effective_model_id(agent, model_id)
+            decision = check_usage_limits(db, user.username, user.groups or [], eff_model_id)
+            if decision.enforcement == "block":
+                _fail_run(
+                    db,
+                    run,
+                    f"Usage limit '{decision.limit_name}' exceeded "
+                    f"({decision.current_usage}/{decision.threshold} {decision.measure})",
+                )
+                return
+
             run.status = "INVOKING"
             db.commit()
-            response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id,
+            response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, eff_model_id,
                                                   access_token, agent.get_allowed_model_ids())
             if stopped():
                 return
@@ -953,7 +985,7 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
                 _fail_run(db, run, f"Failed to invoke agent: {error}")
                 return
             _record_invocation(db, agent.id, session_id, prompt, response, user.username,
-                               usage, model_id or agent.get_default_model_id())
+                               usage, eff_model_id, groups=user.groups)
 
         if stopped():
             return

@@ -4083,78 +4083,6 @@ def refresh_agent(agent_id: int, user: UserInfo = Depends(require_scopes("agent:
     return _agent_response(agent, db)
 
 
-@router.post("/{agent_id}/redeploy", response_model=AgentResponse)
-def redeploy_agent_endpoint(agent_id: int, user: UserInfo = Depends(require_scopes("agent:write")), db: Session = Depends(get_db)) -> AgentResponse:
-    """Redeploy an agent with its current code and config."""
-    agent = get_agent_or_404(agent_id, db, user)
-
-    if agent.source != "deploy":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Only deployed agents can be redeployed"
-        )
-
-    if not agent.runtime_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agent is missing runtime_id"
-        )
-
-    config_entries = db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id).all()
-    env_vars = {entry.key: entry.value for entry in config_entries if entry.value is not None}
-
-    agent.deployment_status = "deploying"
-    db.commit()
-
-    # This endpoint reuses the existing artifact unchanged — but if the
-    # stored env vars now exceed AgentCore Runtime V2's total environmentVariables
-    # payload cap (e.g. a skill was attached since the last full redeploy), the
-    # artifact needs a fresh rebuild just to bake the config file into it.
-    artifact_bucket: str | None = None
-    artifact_key: str | None = None
-    config_json = env_vars.get("AGENT_CONFIG_JSON")
-    if config_json and env_vars_total_bytes(env_vars) > MAX_ENV_VARS_TOTAL_BYTES:
-        try:
-            artifact_bucket, artifact_key = build_agent_artifact(
-                agent.region, agent_framework=agent.agent_framework or "strands"
-            )
-        except Exception as e:
-            agent.deployment_status = "failed"
-            db.commit()
-            logger.error("Failed to rebuild artifact for oversized config on agent %s: %s", agent.id, e)
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=caller_error_detail(e, "Failed to rebuild artifact", logger)
-            )
-        other_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
-        env_vars = other_env_vars | _config_json_env_var(config_json, other_env_vars, artifact_bucket, artifact_key, agent.region)
-
-    try:
-        response = update_runtime(
-            runtime_id=agent.runtime_id,
-            env_vars=env_vars if env_vars else None,
-            artifact_bucket=artifact_bucket,
-            artifact_prefix=artifact_key,
-            region=agent.region,
-        )
-        agent.deployment_status = "deployed"
-        agent.status = response.get("status", "ACTIVE")
-        agent.deployed_at = datetime.utcnow()
-        agent.last_refreshed_at = datetime.utcnow()
-        db.commit()
-        db.refresh(agent)
-    except Exception as e:
-        agent.deployment_status = "failed"
-        db.commit()
-        logger.error("Failed to redeploy agent %s: %s", agent.id, e)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=caller_error_detail(e, "Failed to redeploy agent", logger)
-        )
-
-    return _agent_response(agent, db)
-
-
 @router.put("/{agent_id}/redeploy-deploy", response_model=AgentResponse)
 def redeploy_deploy_agent(
     agent_id: int,
@@ -4921,7 +4849,7 @@ def patch_agent(
         agent.description = request.description
         if agent.runtime_id and agent.source == "deploy":
             try:
-                update_runtime(agent.runtime_id, description=request.description or "")
+                update_runtime(agent.runtime_id, description=request.description or None, region=agent.region)
             except Exception:
                 logger.warning("Failed to propagate description to AgentCore for agent %s", agent_id, exc_info=True)
     if "model_id" in request.model_fields_set and request.model_id is not None:

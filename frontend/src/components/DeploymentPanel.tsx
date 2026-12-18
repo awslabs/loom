@@ -14,7 +14,6 @@ import { groupModels } from "@/lib/models";
 
 interface DeploymentPanelProps {
   agent: AgentResponse;
-  onRedeploy: (id: number) => Promise<void>;
   onPatchAgent?: (id: number, updates: { model_id?: string; allowed_model_ids?: string[] }) => Promise<AgentResponse>;
 }
 

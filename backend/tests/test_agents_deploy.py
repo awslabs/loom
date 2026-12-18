@@ -11,7 +11,6 @@ from sqlalchemy.pool import StaticPool
 from app.main import app
 from app.db import Base, get_db
 from app.models.agent import Agent
-from app.models.config_entry import ConfigEntry
 from app.models.mcp import McpServer, McpServerAccess
 from app.models.a2a import A2aAgent, A2aAgentAccess
 from app.services.registry import RegistryClient
@@ -253,45 +252,6 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertEqual(agent.deployment_status, "failed")
         self.assertEqual(agent.status, "FAILED")
 
-    @patch("app.routers.agents.update_runtime")
-    @patch("app.routers.agents.create_runtime")
-    @patch("app.routers.agents.build_agent_artifact")
-    def test_redeploy_agent(
-        self, mock_build_artifact, mock_create_runtime, mock_update_runtime
-    ):
-        """Test POST /api/agents/{id}/redeploy."""
-        mock_build_artifact.return_value = ("my-bucket", "artifacts/agent.zip")
-        mock_create_runtime.return_value = {
-            "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-redeploy",
-            "agentRuntimeId": "rt-redeploy",
-            "status": "ACTIVE",
-        }
-        mock_update_runtime.return_value = {
-            "agentRuntimeId": "rt-redeploy",
-            "status": "ACTIVE",
-        }
-
-        # First deploy
-        create_resp = self.client.post(
-            "/api/agents",
-            json={
-                "tags": {"loom:group": "demo"},
-                "source": "deploy",
-                "role_arn": "arn:aws:iam::123456789012:role/test-role",
-                "name": "redeploy_agent",
-                "model_id": "us.anthropic.claude-sonnet-4-6-v1",
-            },
-        )
-        agent_id = create_resp.json()["id"]
-
-        # Redeploy
-        response = self.client.post(f"/api/agents/{agent_id}/redeploy")
-
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["deployment_status"], "deployed")
-        mock_update_runtime.assert_called_once()
-
     LONG_PROMPT = "You are a meticulous assistant. " * 200  # ~6.4 KB
 
     def _deploy_with_prompt(self, name: str, prompt: str):
@@ -393,24 +353,127 @@ class TestAgentsDeployRouter(unittest.TestCase):
         self.assertNotIn("AGENT_CONFIG_JSON", env_vars)
         mock_bake.assert_called_once()
 
-    def test_redeploy_registered_agent_rejected(self):
-        """Test that redeploying a registered (non-deployed) agent returns 400."""
+    def test_lightweight_redeploy_endpoint_is_removed(self) -> None:
+        """POST /{id}/redeploy always failed and nothing called it (issue #141);
+        full edits go through PUT /{id}/redeploy-deploy."""
         agent = Agent(
-            arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/reg-only",
-            runtime_id="reg-only",
-            name="Registered Agent",
-            status="READY",
-            region="us-east-1",
-            account_id="123456789012",
-            source="register",
+            arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-gone",
+            runtime_id="rt-gone", name="gone_agent", status="READY",
+            region="us-east-1", account_id="123456789012", source="deploy",
         )
+        agent.set_tags({"loom:group": "demo"})
         self.session.add(agent)
         self.session.commit()
-        self.session.refresh(agent)
-
         response = self.client.post(f"/api/agents/{agent.id}/redeploy")
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("Only deployed agents", response.json()["detail"])
+        self.assertIn(response.status_code, (404, 405))
+
+    # A GetAgentRuntime response for the runtime these tests deploy.
+    CURRENT_RUNTIME = {
+        "agentRuntimeId": "rt-merge",
+        "status": "READY",
+        "agentRuntimeArtifact": {"codeConfiguration": {
+            "code": {"s3": {"bucket": "my-bucket", "prefix": "artifacts/agent.zip"}},
+            "runtime": "PYTHON_3_13",
+            "entryPoint": ["opentelemetry-instrument", "src/handler.py"],
+        }},
+        "roleArn": "arn:aws:iam::123456789012:role/test-role",
+        "networkConfiguration": {"networkMode": "PUBLIC"},
+        "description": "old description",
+        "protocolConfiguration": {"serverProtocol": "MCP"},
+        "environmentVariables": {"AGENT_CONFIG_JSON": "{\"system_prompt\": \"hi\"}", "AWS_REGION": "us-west-2"},
+        "lifecycleConfiguration": {"idleRuntimeSessionTimeout": 300, "maxLifetime": 3600},
+    }
+
+    def _deployed_agent(self, name: str) -> int:
+        with patch("app.routers.agents.build_agent_artifact", return_value=("my-bucket", "artifacts/agent.zip")), \
+             patch("app.routers.agents.create_runtime", return_value={
+                 "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/rt-merge",
+                 "agentRuntimeId": "rt-merge", "status": "ACTIVE",
+             }):
+            response = self._deploy_with_prompt(name, "Be helpful.")
+        self.assertEqual(response.status_code, 201, response.text)
+        agent = self.session.query(Agent).filter(Agent.name == name).first()
+        agent.region = "us-west-2"
+        self.session.commit()
+        return agent.id
+
+    def _control_plane(self) -> MagicMock:
+        client = MagicMock()
+        client.get_agent_runtime.return_value = dict(self.CURRENT_RUNTIME)
+        client.update_agent_runtime.return_value = {"agentRuntimeId": "rt-merge", "status": "UPDATING"}
+        return client
+
+    @staticmethod
+    def _real_update_runtime_against(client: MagicMock, boto_client: MagicMock):
+        """Patch the router's update_runtime with the real one, run against a
+        fake control-plane client only for the duration of that call."""
+        from app.services.deployment import update_runtime as real_update_runtime
+
+        def call(*args, **kwargs):
+            with patch("boto3.client", boto_client):
+                return real_update_runtime(*args, **kwargs)
+
+        boto_client.return_value = client
+        return patch("app.routers.agents.update_runtime", side_effect=call)
+
+    def test_description_patch_updates_the_runtime_and_keeps_its_config(self) -> None:
+        """PATCH used to send only the description, which UpdateAgentRuntime
+        rejects (no artifact/role); it now sends the merged configuration."""
+        agent_id = self._deployed_agent("describe_me")
+        client = self._control_plane()
+
+        mock_boto_client = MagicMock()
+        with self._real_update_runtime_against(client, mock_boto_client):
+            response = self.client.patch(f"/api/agents/{agent_id}", json={"description": "new description"})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        mock_boto_client.assert_any_call("bedrock-agentcore-control", region_name="us-west-2")
+        sent = client.update_agent_runtime.call_args.kwargs
+        self.assertEqual(sent["description"], "new description")
+        for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration", "protocolConfiguration",
+                      "environmentVariables", "lifecycleConfiguration"):
+            with self.subTest(field=field):
+                self.assertEqual(sent[field], self.CURRENT_RUNTIME[field])
+
+    def test_description_patch_to_empty_removes_the_runtime_description(self) -> None:
+        agent_id = self._deployed_agent("undescribe_me")
+        client = self._control_plane()
+
+        with self._real_update_runtime_against(client, MagicMock()):
+            response = self.client.patch(f"/api/agents/{agent_id}", json={"description": ""})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        sent = client.update_agent_runtime.call_args.kwargs
+        self.assertNotIn("description", sent)
+        self.assertEqual(sent["environmentVariables"], self.CURRENT_RUNTIME["environmentVariables"])
+
+    @patch("app.routers.agents.bake_config_into_artifact")
+    @patch("app.routers.agents.build_agent_artifact", return_value=("my-bucket", "artifacts/agent-2.zip"))
+    def test_full_edit_keeps_the_runtime_protocol(self, _mock_build, _mock_bake) -> None:
+        """redeploy-deploy never sends protocolConfiguration; the merge keeps
+        the runtime's protocol instead of resetting it to the default."""
+        agent_id = self._deployed_agent("keep_protocol")
+        client = self._control_plane()
+
+        with self._real_update_runtime_against(client, MagicMock()):
+            response = self.client.put(
+                f"/api/agents/{agent_id}/redeploy-deploy",
+                json={
+                    "tags": {"loom:group": "demo"},
+                    "source": "deploy",
+                    "role_arn": "arn:aws:iam::123456789012:role/test-role",
+                    "name": "keep_protocol",
+                    "model_id": "us.anthropic.claude-sonnet-4-6-v1",
+                    "agent_description": "Be more helpful.",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        sent = client.update_agent_runtime.call_args.kwargs
+        self.assertEqual(sent["protocolConfiguration"], {"serverProtocol": "MCP"})
+        self.assertEqual(sent["agentRuntimeArtifact"]["codeConfiguration"]["code"]["s3"]["prefix"], "artifacts/agent-2.zip")
+        self.assertIn("Be more helpful.", json.loads(sent["environmentVariables"]["AGENT_CONFIG_JSON"])["system_prompt"])
+        self.assertNotIn("lifecycleConfiguration", sent)  # no idle/max-lifetime in the edit: AWS defaults
 
     @patch("app.routers.agents.create_runtime")
     @patch("app.routers.agents.build_agent_artifact")

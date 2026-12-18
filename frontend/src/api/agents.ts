@@ -69,12 +69,6 @@ export function updateHarnessAgent(
   });
 }
 
-export function redeployAgent(id: number): Promise<AgentResponse> {
-  return apiFetch<AgentResponse>(`/api/agents/${id}/redeploy`, {
-    method: "POST",
-  });
-}
-
 export function refreshAgent(id: number): Promise<AgentResponse> {
   return apiFetch<AgentResponse>(`/api/agents/${id}/refresh`, {
     method: "POST",

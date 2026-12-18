@@ -336,8 +336,7 @@ def invoke_harness_stream(
     if stream is None:
         return
 
-    total_input_tokens = 0
-    total_output_tokens = 0
+    stream_usage = _StreamUsage()
     current_tool_name: str | None = None
     current_tool_use_id: str | None = None
     current_tool_input_chunks: list[str] = []
@@ -380,9 +379,7 @@ def invoke_harness_stream(
 
         elif "metadata" in event:
             meta = event["metadata"]
-            usage = meta.get("usage", {})
-            total_input_tokens += usage.get("inputTokens", 0)
-            total_output_tokens += usage.get("outputTokens", 0)
+            stream_usage.add(meta.get("usage"))
             trace_guardrail = (meta.get("trace") or {}).get("guardrail")
             if isinstance(trace_guardrail, dict):
                 guardrail_trace = trace_guardrail
@@ -405,15 +402,9 @@ def invoke_harness_stream(
             }},
         }
 
-    if total_input_tokens > 0 or total_output_tokens > 0:
-        yield {
-            "type": "metadata",
-            "content": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-                "total_tokens": total_input_tokens + total_output_tokens,
-            },
-        }
+    usage_event = stream_usage.event()
+    if usage_event is not None:
+        yield usage_event
 
     # When the stream stops for an inline tool_use, yield a special event
     # so the caller can handle the HITL loop (wait for user, then resume).
@@ -431,6 +422,48 @@ def invoke_harness_stream(
                 "tool_use_id": current_tool_use_id,
                 "tool_name": current_tool_name,
                 "tool_input": tool_input,
+            },
+        }
+
+
+class _StreamUsage:
+    """Sums a harness stream's ``metadata.usage`` blocks (one per model call).
+
+    ``event()`` is the ``metadata`` chunk the router sums across legs, or
+    None if the stream carried no usage at all — the router then knows to
+    estimate the leg (issue #97: a leg ending in ``tool_use`` has been seen
+    to emit no ``metadata`` event).
+    """
+
+    _KEYS = {
+        "input_tokens": "inputTokens",
+        "output_tokens": "outputTokens",
+        "cache_read_input_tokens": "cacheReadInputTokens",
+        "cache_write_input_tokens": "cacheWriteInputTokens",
+    }
+
+    def __init__(self) -> None:
+        self.totals = dict.fromkeys(self._KEYS, 0)
+        self.model_calls = 0
+
+    def add(self, usage: Any) -> None:
+        if not isinstance(usage, dict) or not usage:
+            return
+        self.model_calls += 1
+        for attr, key in self._KEYS.items():
+            value = usage.get(key, 0)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                self.totals[attr] += value
+
+    def event(self) -> dict[str, Any] | None:
+        if not self.model_calls:
+            return None
+        return {
+            "type": "metadata",
+            "content": {
+                **self.totals,
+                "total_tokens": sum(self.totals.values()),
+                "model_calls": self.model_calls,
             },
         }
 
@@ -525,8 +558,7 @@ def resume_harness_stream(
     if stream is None:
         return
 
-    total_input_tokens = 0
-    total_output_tokens = 0
+    stream_usage = _StreamUsage()
     current_tool_name_r: str | None = None
     current_tool_use_id_r: str | None = None
     current_tool_input_chunks_r: list[str] = []
@@ -564,20 +596,11 @@ def resume_harness_stream(
             stop_reason_r = event["messageStop"].get("stopReason")
 
         elif "metadata" in event:
-            meta = event["metadata"]
-            usage = meta.get("usage", {})
-            total_input_tokens += usage.get("inputTokens", 0)
-            total_output_tokens += usage.get("outputTokens", 0)
+            stream_usage.add(event["metadata"].get("usage"))
 
-    if total_input_tokens > 0 or total_output_tokens > 0:
-        yield {
-            "type": "metadata",
-            "content": {
-                "input_tokens": total_input_tokens,
-                "output_tokens": total_output_tokens,
-                "total_tokens": total_input_tokens + total_output_tokens,
-            },
-        }
+    usage_event = stream_usage.event()
+    if usage_event is not None:
+        yield usage_event
 
     if stop_reason_r == "tool_use" and current_tool_use_id_r:
         tool_input_str = "".join(current_tool_input_chunks_r)

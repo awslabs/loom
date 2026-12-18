@@ -130,6 +130,18 @@ class Agent(Base):
         except json.JSONDecodeError:
             return []
 
+    def get_default_model_id(self) -> str | None:
+        """The model_id in the agent's AGENT_CONFIG_JSON config entry, if any."""
+        for entry in self.config_entries or []:
+            if entry.key != "AGENT_CONFIG_JSON" or not entry.value:
+                continue
+            try:
+                model_id = json.loads(entry.value).get("model_id")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                return None
+            return model_id if isinstance(model_id, str) and model_id else None
+        return None
+
     def set_allowed_model_ids(self, model_ids: list[str]) -> None:
         """Serialize allowed_model_ids to JSON text."""
         self.allowed_model_ids = json.dumps(model_ids) if model_ids else None

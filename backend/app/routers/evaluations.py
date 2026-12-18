@@ -45,6 +45,7 @@ from app.services.cognito import get_cognito_token
 from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.redaction import caller_error_detail, public_aws_error
 from app.services.secrets import get_secret
+from app.services.token_usage import UsageCollector, UsageResult, apply_usage, find_model_pricing, price_usage
 
 logger = logging.getLogger(__name__)
 
@@ -584,27 +585,41 @@ def _evaluator_set(tc: EvaluationTestCase) -> tuple[str, ...]:
     return tuple(sorted(set(tc.get_evaluator_ids())))
 
 
+class _Invoked(NamedTuple):
+    """A test-case invocation's response text, error, and reported token usage."""
+    text: str | None
+    error: str | None
+    usage: UsageCollector | None = None
+
+
 def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: str | None,
-                 access_token: str | None, allowed_model_ids: list[str]) -> tuple[str | None, str | None]:
-    """Invoke the agent. Returns (response text, error).
+                 access_token: str | None, allowed_model_ids: list[str]) -> _Invoked:
+    """Invoke the agent. Returns its response text, error and token usage.
 
     Every test-case run invokes the agent through here, so the model override
     a test case was saved with is checked against the agent's allowed models
     at run time too: the allowed list may have narrowed since it was saved."""
     if (refused := _model_not_allowed(model_id, allowed_model_ids)):
-        return None, refused
+        return _Invoked(None, refused)
     try:
         chunks = list(invoke_agent(
             arn=arn, qualifier="DEFAULT", session_id=session_id, prompt=prompt, region=region,
             runtime_model_id=model_id, access_token=access_token,
         ))
     except Exception as exc:
-        return None, caller_error_detail(exc, "Failed to invoke agent", logger, include_prefix=False)
-    return "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None, None
+        return _Invoked(None, caller_error_detail(exc, "Failed to invoke agent", logger, include_prefix=False))
+    usage = UsageCollector()
+    for chunk in chunks:
+        content = chunk.get("content")
+        if chunk.get("type") == "structured" and isinstance(content, dict) and "usage" in content:
+            usage.record_agent_event(content["usage"])
+    text = "".join(c.get("content", "") for c in chunks if c.get("type") == "text") or None
+    return _Invoked(text, None, usage)
 
 
 def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
-                       response: str | None, username: str | None) -> None:
+                       response: str | None, username: str | None,
+                       usage: UsageCollector | None = None, model_id: str | None = None) -> None:
     """Record a test-case invocation as a real session/invocation.
 
     Test-case runs invoke the agent through the service layer directly rather
@@ -613,15 +628,26 @@ def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
     session trace" from the evaluations tab: the session genuinely exists in
     AgentCore (and is what gets scored), but GET /sessions/{id} 404s because
     Loom never persisted it.
+
+    Token usage is recorded only when the agent reported it: an estimate
+    would cost a CountTokens call per run for a number that misses the
+    system prompt, tools and tool loop anyway.
     """
     db.add(InvocationSession(
         agent_id=agent_id, session_id=session_id, qualifier="DEFAULT",
         status="complete", created_at=datetime.utcnow(), user_id=username,
     ))
-    db.add(Invocation(
-        session_id=session_id, invocation_id=str(uuid4()), status="complete",
+    invocation = Invocation(
+        session_id=session_id, invocation_id=str(uuid4()), status="complete", model_id=model_id,
         prompt_text=prompt, response_text=response, created_at=datetime.utcnow(),
-    ))
+    )
+    if usage is not None and usage.measured_legs:
+        total = usage.total()
+        apply_usage(invocation, UsageResult(
+            usage=total, usage_source=usage.source(),
+            estimated_cost=price_usage(total, find_model_pricing(model_id)),
+        ))
+    db.add(invocation)
     db.commit()
 
 
@@ -765,6 +791,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             for run_id, prompt in items if run_id in runs and runs[run_id].test_case_id in tcs
         ]
         arn, region, agent_name, allowed_models = agent.arn, agent.region, agent.name, agent.get_allowed_model_ids()
+        default_model = agent.get_default_model_id()
         log_group = derive_log_group(agent.runtime_id, "DEFAULT")
         _warm_boto3_clients(region)
 
@@ -782,13 +809,14 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             live = []
             for item in work:
                 if item.prompt is not None:
-                    response, error = invoked[item.run_id].result()
+                    response, error, usage = invoked[item.run_id].result()
                     if item.run_id not in rows:
                         continue
                     if error is not None:
                         _fail_run(db, rows[item.run_id], f"Failed to invoke agent: {error}")
                         continue
-                    _record_invocation(db, agent_id, item.session_id, item.prompt, response, user.username)
+                    _record_invocation(db, agent_id, item.session_id, item.prompt, response, user.username,
+                                       usage, item.model_id or default_model)
                 if item.run_id in rows:
                     live.append(item)
 
@@ -916,15 +944,16 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
                 return
             run.status = "INVOKING"
             db.commit()
-            response, error = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id, access_token,
-                                           agent.get_allowed_model_ids())
+            response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id,
+                                                  access_token, agent.get_allowed_model_ids())
             if stopped():
                 return
             db.refresh(run)
             if error is not None:
                 _fail_run(db, run, f"Failed to invoke agent: {error}")
                 return
-            _record_invocation(db, agent.id, session_id, prompt, response, user.username)
+            _record_invocation(db, agent.id, session_id, prompt, response, user.username,
+                               usage, model_id or agent.get_default_model_id())
 
         if stopped():
             return

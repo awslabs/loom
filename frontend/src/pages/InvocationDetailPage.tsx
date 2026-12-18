@@ -6,6 +6,8 @@ import { MarkdownBlock } from "@/components/MarkdownRenderer";
 import { toast } from "sonner";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatTimestamp } from "@/lib/format";
+import { compactModelId } from "@/lib/models";
+import { costProvenanceLabel, tokenBreakdown, totalTokens, usageSourceLabel } from "@/lib/tokenUsage";
 import type { BadgeVariant } from "@/lib/status";
 import type { AgentResponse, SessionResponse, InvocationResponse } from "@/api/types";
 
@@ -95,13 +97,27 @@ export function InvocationDetailPage({ agent, session, invocation, onOpenLogs, o
     toast.success(`Copied ${label}`);
   };
 
-  const metrics: [string, string][] = [
-    ["Request ID", invocation.request_id ? invocation.request_id.slice(0, 13) : "—"],
+  const hasUsage = invocation.input_tokens != null || invocation.output_tokens != null;
+  const modelId = invocation.model_id ?? agent.model_id;
+  // [label, shown value, full value on hover, may wrap]
+  const metrics: [string, string, string?, boolean?][] = [
+    ["Request ID", invocation.request_id ? invocation.request_id.slice(0, 13) : "—", invocation.request_id ?? undefined],
     ["Duration", formatSeconds(durationMs)],
     ["Cold start", formatSeconds(coldStartMs)],
-    ["Tokens", invocation.input_tokens != null || invocation.output_tokens != null ? `${invocation.input_tokens ?? 0} in · ${invocation.output_tokens ?? 0} out` : "—"],
-    ["Model", agent.model_id ?? "—"],
+    ["Tokens", hasUsage ? totalTokens(invocation).toLocaleString() : "—"],
+    ["Model", modelId ? compactModelId(modelId) : "—", modelId ?? undefined, true],
     ["Created", formatTimestamp(invocation.created_at, timezone)],
+  ];
+
+  // Token usage (issue #94): uncached input, output and prompt-cache counts
+  // across every model call of the invocation, and where they came from.
+  const usageMetrics: [string, string][] = [
+    ["Input (uncached)", hasUsage ? (invocation.input_tokens ?? 0).toLocaleString() : "—"],
+    ["Output", hasUsage ? (invocation.output_tokens ?? 0).toLocaleString() : "—"],
+    ["Cache read", hasUsage ? (invocation.cache_read_input_tokens ?? 0).toLocaleString() : "—"],
+    ["Cache write", hasUsage ? (invocation.cache_write_input_tokens ?? 0).toLocaleString() : "—"],
+    ["Model calls", invocation.model_calls != null ? String(invocation.model_calls) : "—"],
+    ["Token source", hasUsage ? usageSourceLabel(invocation.usage_source).toLowerCase() : "—"],
   ];
 
   return (
@@ -121,9 +137,19 @@ export function InvocationDetailPage({ agent, session, invocation, onOpenLogs, o
           </div>
         </div>
 
+        {/* On wide screens every column but Model keeps its full width; Model takes the slack and wraps. */}
+        <div className="grid grid-cols-2 overflow-hidden rounded-[10px] border bg-muted sm:grid-cols-3 lg:grid-cols-[repeat(4,minmax(max-content,1fr))_minmax(0,2fr)_minmax(max-content,1.5fr)]">
+          {metrics.map(([label, value, full, wrap], i) => (
+            <div key={label} className={`flex min-w-0 flex-col gap-1 px-3.5 py-2.5 ${i < metrics.length - 1 ? "border-r" : ""}`}>
+              <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">{label}</span>
+              {/* The model ID wraps rather than truncates: its end is the part that matters. */}
+              <span className={`${wrap ? "break-all" : "truncate"} font-mono text-[12.5px] tabular-nums`} title={full ?? value}>{value}</span>
+            </div>
+          ))}
+        </div>
         <div className="grid grid-cols-2 overflow-hidden rounded-[10px] border bg-muted sm:grid-cols-3 lg:grid-cols-6">
-          {metrics.map(([label, value], i) => (
-            <div key={label} className={`flex flex-col gap-1 px-3.5 py-2.5 ${i < metrics.length - 1 ? "border-r" : ""}`}>
+          {usageMetrics.map(([label, value], i) => (
+            <div key={label} className={`flex flex-col gap-1 px-3.5 py-2.5 ${i < usageMetrics.length - 1 ? "border-r" : ""}`}>
               <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">{label}</span>
               <span className="truncate font-mono text-[12.5px] tabular-nums">{value}</span>
             </div>
@@ -138,7 +164,8 @@ export function InvocationDetailPage({ agent, session, invocation, onOpenLogs, o
           <Card className="gap-0 py-0">
             <div className="flex items-center gap-2.5 border-b px-[18px] py-3.5">
               <span className="text-[13.5px] font-semibold">Prompt</span>
-              {invocation.input_tokens != null && (
+              {/* Only an estimate counts the prompt alone; measured input is the whole turn's. */}
+              {invocation.input_tokens != null && usageSourceLabel(invocation.usage_source) === "ESTIMATED" && (
                 <span className="rounded-[5px] border bg-muted px-1.5 py-0.5 font-mono text-[10px] tracking-wide text-muted-foreground">{invocation.input_tokens} TOKENS</span>
               )}
               {invocation.prompt_text && (
@@ -208,7 +235,7 @@ export function InvocationDetailPage({ agent, session, invocation, onOpenLogs, o
 
         {/* receipt rail */}
         <div className="flex flex-col gap-3.5">
-          <RailCard title="Cost" meta={<span className="rounded-[4px] border bg-muted px-1.5 py-0.5 font-mono text-[9.5px] tracking-wide text-muted-foreground">{invocation.cost_source === "usage_logs" ? "ACTUAL" : "ESTIMATED"}</span>}>
+          <RailCard title="Cost" meta={<span className="ml-auto rounded-[4px] border bg-muted px-1.5 py-0.5 text-right font-mono text-[9.5px] tracking-wide text-muted-foreground" title="Token counts come from the agent or harness (or an estimate). Runtime cost is estimated from duration until it's matched against AWS usage logs.">{costProvenanceLabel(invocation)}</span>}>
             <div className="flex items-baseline gap-1.5">
               <span className="font-mono text-2xl font-semibold tracking-tight tabular-nums">{formatCost(grandTotal)}</span>
               <span className="text-[11.5px] text-muted-foreground">total</span>
@@ -227,7 +254,7 @@ export function InvocationDetailPage({ agent, session, invocation, onOpenLogs, o
                 <span className="ml-auto font-mono text-[11.5px] tabular-nums">{formatCost(modelCost)}</span>
               </div>
               <div className="flex items-center gap-2 pl-[14px] text-[12px] text-muted-foreground">
-                <span>Tokens ({invocation.input_tokens ?? 0} in + {invocation.output_tokens ?? 0} out)</span>
+                <span>Tokens ({tokenBreakdown(invocation)})</span>
                 <span className="ml-auto font-mono text-[11px] tabular-nums">{formatCost(modelCost)}</span>
               </div>
 

@@ -21,6 +21,7 @@ import { TraceGraph } from "@/components/TraceGraph";
 import { useLogs } from "@/hooks/useLogs";
 import { useTraces } from "@/hooks/useTraces";
 import { useTimezone } from "@/contexts/TimezoneContext";
+import { sumUsage, tokenBreakdown, totalTokens, usageTooltip } from "@/lib/tokenUsage";
 import { formatTimestamp } from "@/lib/format";
 import { statusVariant } from "@/lib/status";
 import type { SessionResponse, AgentResponse, LogStreamInfo, InvocationResponse } from "@/api/types";
@@ -194,15 +195,15 @@ export function SessionDetailPage({ agent, session, onSelectInvocation, onRerunI
 
   const totalDurationMs = session.invocations.reduce((sum, i) => sum + (i.client_duration_ms ?? 0), 0);
   const coldStartMs = session.invocations.find((i) => i.cold_start_latency_ms != null)?.cold_start_latency_ms ?? null;
-  const totalInputTokens = session.invocations.reduce((sum, i) => sum + (i.input_tokens ?? 0), 0);
-  const totalOutputTokens = session.invocations.reduce((sum, i) => sum + (i.output_tokens ?? 0), 0);
+  const sessionUsage = sumUsage(session.invocations);
   const totalCost = session.invocations.reduce((sum, i) => sum + invocationCostParts(i).total, 0);
 
   const metrics: [string, string][] = [
     ["Invoked by", session.user_id ?? "—"],
     ["Duration", formatSeconds(totalDurationMs)],
     ["Cold start", formatSeconds(coldStartMs)],
-    ["Tokens", totalInputTokens + totalOutputTokens > 0 ? `${totalInputTokens} / ${totalOutputTokens}` : "—"],
+    ["Tokens", totalTokens(sessionUsage) > 0 ? tokenBreakdown(sessionUsage) : "—"],
+    ["Model calls", sessionUsage.model_calls > 0 ? String(sessionUsage.model_calls) : "—"],
     ["Est. cost", formatCost(totalCost)],
     ["Created", formatTimestamp(session.created_at, timezone)],
   ];
@@ -232,11 +233,11 @@ export function SessionDetailPage({ agent, session, onSelectInvocation, onRerunI
         </div>
 
         {/* metrics strip */}
-        <div className="grid grid-cols-2 overflow-hidden rounded-[10px] border bg-muted sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 overflow-hidden rounded-[10px] border bg-muted sm:grid-cols-4 lg:grid-cols-7">
           {metrics.map(([label, value], i) => (
             <div key={label} className={`flex flex-col gap-1 px-3.5 py-2.5 ${i < metrics.length - 1 ? "border-r" : ""}`}>
               <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">{label}</span>
-              <span className="truncate font-mono text-[12.5px] tabular-nums">{value}</span>
+              <span className="truncate font-mono text-[12.5px] tabular-nums" title={label === "Tokens" ? usageTooltip(sessionUsage) : value}>{value}</span>
             </div>
           ))}
         </div>
@@ -276,7 +277,7 @@ export function SessionDetailPage({ agent, session, onSelectInvocation, onRerunI
                     <span>{formatSeconds(inv.client_duration_ms)}</span>
                     {inv.cold_start_latency_ms != null && (<><span>·</span><span>cold {formatSeconds(inv.cold_start_latency_ms)}</span></>)}
                     <span>·</span>
-                    <span>{inv.input_tokens ?? 0}/{inv.output_tokens ?? 0} tok</span>
+                    <span title={usageTooltip(inv)}>{tokenBreakdown(inv)}</span>
                   </div>
                   {total > 0 && (
                     <>

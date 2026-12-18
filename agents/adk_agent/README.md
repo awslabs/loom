@@ -144,6 +144,17 @@ The optional top-level `guardrail` config key (same schema as `strands_agent`; a
 
 **IAM:** the agent execution role needs `bedrock:ApplyGuardrail` on the guardrail ARNs (`arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*` in `shared/iac/role.yaml`). This is required for enforce mode too, not only for the standalone API. The guardrail must be in the same region as the model.
 
+### Token Usage and Prompt Caching
+
+**Usage reporting (issue #94):** like the Strands agent, each leg (a prompt or an approval resume) ends with a `{"usage": {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheWriteInputTokens", "modelCalls"}}` stream event, which Loom sums into the invocation's record.
+- `src/integrations/usage.py` sums `usage_metadata` from the turn's non-partial events. ADK's `LiteLlm` attaches each model call's usage to exactly one final event.
+- LiteLLM's `prompt_tokens` includes cache reads and writes, so they're subtracted out. `inputTokens` is the uncached input, as Bedrock Converse reports it.
+
+**Prompt caching:** the optional top-level `prompt_cache` config key turns on caching, for example `{"enabled": true, "ttl": "5m"}`. Loom writes it at deploy time.
+- For Bedrock Claude models, `LiteLlm` gets `cache_control_injection_points`, one on the system message and one on the latest message. Those are the same places Strands' `auto` strategy uses, so the tools, system prompt and conversation are cached through the tool loop.
+- Other models run uncached, since a non-Claude Bedrock model may reject a cache point.
+- LiteLLM only forwards the TTL to models that support extended TTLs; others use Bedrock's default of 5 minutes.
+
 ### Observability (OTEL)
 
 `TelemetryPlugin` (`src/telemetry.py`) is a `BasePlugin` producing the same span hierarchy as `strands_agent`'s `TelemetryHook`: `agent.invocation` (root, per request) with `tool.call` and `model.call` child spans. ADK splits success/error into separate callback pairs (`after_*_callback` / `on_*_error_callback`), both of which close the same pending span so the resulting span shape matches Strands' output exactly.

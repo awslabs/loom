@@ -5,7 +5,7 @@ import os
 from typing import Optional
 
 from strands import Agent
-from strands.models import Model
+from strands.models import CacheConfig, Model
 from strands.models.bedrock import BedrockModel
 from strands.models.openai import OpenAIModel
 from strands.models.anthropic import AnthropicModel
@@ -62,6 +62,14 @@ def _build_model(config: AgentConfig) -> Model:
                 guardrail.guardrail_id, guardrail.guardrail_version,
                 guardrail.stream_processing_mode, guardrail.redact_history,
             )
+        if config.prompt_cache is not None:
+            # "auto" places cache points on the tools, system prompt and latest
+            # message for Claude models, and leaves other models uncached.
+            # One TTL everywhere keeps Bedrock's non-increasing-TTL rule.
+            model_kwargs["cache_config"] = CacheConfig(
+                strategy="auto", ttl=config.prompt_cache.ttl, system_prompt_ttl=True, tools_ttl=True,
+            )
+            logger.info("Prompt caching enabled for BedrockModel (ttl=%s)", config.prompt_cache.ttl)
         return BedrockModel(**model_kwargs)
 
     if provider not in ("openai", "anthropic", "litellm"):

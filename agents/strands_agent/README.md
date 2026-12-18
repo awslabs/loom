@@ -270,6 +270,26 @@ The optional top-level `guardrail` config key (absent or `null` = no guardrail) 
 
 **IAM:** the agent execution role needs `bedrock:ApplyGuardrail` on the guardrail ARNs (`arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*` in `shared/iac/role.yaml`). This is required for enforce mode too, not only for the standalone API. The guardrail must be in the same region as the model.
 
+### Token Usage and Prompt Caching
+
+**Usage reporting (issue #94):** each leg of an invocation (a prompt, or an approval or elicitation resume) ends with a stream event Loom sums into the invocation's record:
+
+```json
+{"usage": {"inputTokens": 4, "outputTokens": 70, "cacheReadInputTokens": 6183, "cacheWriteInputTokens": 6254, "modelCalls": 2}}
+```
+
+- The counts come from the newest `AgentInvocation` in `agent.event_loop_metrics` (`src/integrations/usage.py`). Strands starts one per `stream_async` call, so it holds exactly this leg: every model call in the tool loop, with the system prompt, tools and history included.
+- `inputTokens` is the uncached input, as Bedrock Converse reports it. A provider that folds cache tokens into it has them taken back out.
+- A leg that fails still reports the calls it made.
+
+**Prompt caching:** the optional top-level `prompt_cache` config key turns on Bedrock prompt caching. Loom writes it at deploy time, and absent or `null` means off:
+
+```json
+"prompt_cache": {"enabled": true, "ttl": "5m"}
+```
+
+The `BedrockModel` gets `CacheConfig(strategy="auto", ttl=<ttl>, system_prompt_ttl=True, tools_ttl=True)`, which caches the tools, the system prompt and the latest message, so each model call re-reads that prefix at the cache price. `auto` caches only Claude model IDs; other models run uncached. `ttl` is `5m` or `1h`, and any other value fails config loading.
+
 ### Observability (OTEL)
 
 The agent emits OpenTelemetry traces and metrics via the AWS Distro for OpenTelemetry (ADOT).

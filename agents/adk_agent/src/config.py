@@ -120,6 +120,34 @@ class GuardrailConfig:
 
 
 @dataclass
+class PromptCacheConfig:
+    """Bedrock prompt caching (issue #94): cache points on the system prompt,
+    tools and conversation, so each model call re-reads that prefix from the
+    cache instead of paying full input price for it. Claude models only;
+    others run uncached."""
+
+    ttl: str = "5m"
+
+
+PROMPT_CACHE_TTLS = ("5m", "1h")
+
+
+def _parse_prompt_cache(data: Optional[dict]) -> Optional[PromptCacheConfig]:
+    """Parse the optional ``prompt_cache`` block. Absent, null or disabled
+    means no caching; a malformed block raises, like the guardrail block."""
+    if not data:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("'prompt_cache' must be an object")
+    if not data.get("enabled"):
+        return None
+    ttl = str(data.get("ttl") or "5m")
+    if ttl not in PROMPT_CACHE_TTLS:
+        raise ValueError(f"Unsupported prompt_cache ttl: '{ttl}'")
+    return PromptCacheConfig(ttl=ttl)
+
+
+@dataclass
 class AgentConfig:
     """Top-level agent configuration."""
 
@@ -131,6 +159,7 @@ class AgentConfig:
     api_key_secret_arn: str = ""
     integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
     guardrail: Optional[GuardrailConfig] = None
+    prompt_cache: Optional[PromptCacheConfig] = None
 
 
 _GUARDRAIL_MODES = ("enforce", "monitor")
@@ -277,6 +306,7 @@ def _parse_config(data: dict) -> AgentConfig:
         api_key_secret_arn=data.get("api_key_secret_arn", ""),
         integrations=_parse_integrations(data.get("integrations")),
         guardrail=_parse_guardrail(data.get("guardrail")),
+        prompt_cache=_parse_prompt_cache(data.get("prompt_cache")),
     )
 
 

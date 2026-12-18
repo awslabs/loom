@@ -231,6 +231,8 @@ def _build_bedrock_models(
                 "max_tokens": max_tokens,
                 "input_price_per_1k_tokens": round(input_price, 6),
                 "output_price_per_1k_tokens": round(output_price, 6),
+                "cache_read_price_per_1k_tokens": price_match.get("cache_read_price_per_1k_tokens"),
+                "cache_write_price_per_1k_tokens": price_match.get("cache_write_price_per_1k_tokens"),
                 "pricing_as_of": "live",
                 "pricing_source": "litellm",
                 "pricing_fetched_at": now_iso,
@@ -339,6 +341,21 @@ def _fetch_litellm_catalog(timeout: float = 5.0) -> dict[str, dict[str, Any]] | 
     return raw
 
 
+def _cache_prices_per_1k(entry: dict[str, Any]) -> dict[str, float | None]:
+    """Prompt-cache read/write prices per 1k tokens from a LiteLLM pricing
+    entry, None where LiteLLM doesn't publish one (issue #94)."""
+    def _per_1k(key: str) -> float | None:
+        value = entry.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(value * 1000, 6)
+
+    return {
+        "cache_read_price_per_1k_tokens": _per_1k("cache_read_input_token_cost"),
+        "cache_write_price_per_1k_tokens": _per_1k("cache_creation_input_token_cost"),
+    }
+
+
 def _litellm_pricing_by_normalized_id(
     raw_catalog: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
@@ -356,6 +373,7 @@ def _litellm_pricing_by_normalized_id(
             "output_cost_per_token": output_cost,
             "max_tokens": entry.get("max_tokens"),
             "litellm_provider": entry.get("litellm_provider"),
+            **_cache_prices_per_1k(entry),
         }
     return pricing
 
@@ -427,6 +445,7 @@ def _build_litellm_models(raw_catalog: dict[str, dict[str, Any]]) -> list[dict[s
                 "max_tokens": max_tokens,
                 "input_price_per_1k_tokens": round((input_cost or 0) * 1000, 6),
                 "output_price_per_1k_tokens": round((output_cost or 0) * 1000, 6),
+                **_cache_prices_per_1k(entry),
                 "pricing_as_of": "live",
                 "pricing_source": "litellm",
                 "pricing_fetched_at": now_iso,
@@ -458,6 +477,8 @@ def _merge_models(
         if price_match and price_match.get("input_cost_per_token") is not None:
             entry["input_price_per_1k_tokens"] = price_match["input_cost_per_token"] * 1000
             entry["output_price_per_1k_tokens"] = (price_match.get("output_cost_per_token") or 0) * 1000
+            entry["cache_read_price_per_1k_tokens"] = price_match.get("cache_read_price_per_1k_tokens")
+            entry["cache_write_price_per_1k_tokens"] = price_match.get("cache_write_price_per_1k_tokens")
             if price_match.get("max_tokens"):
                 entry["max_tokens"] = price_match["max_tokens"]
             entry["pricing_source"] = "litellm"

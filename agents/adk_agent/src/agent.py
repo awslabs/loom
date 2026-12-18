@@ -31,6 +31,29 @@ from src.telemetry import TelemetryPlugin
 logger = logging.getLogger(__name__)
 
 
+def _prompt_cache_kwargs(config: AgentConfig) -> dict[str, Any]:
+    """LiteLLM cache points for Bedrock prompt caching (issue #94).
+
+    One on the system prompt (caching the tools and system prefix) and one on
+    the latest message (caching the conversation so far, so each tool-loop
+    call re-reads it), the same places Strands' ``CacheConfig("auto")`` uses.
+    Like that strategy, only Claude models get them: other Bedrock models
+    may reject a cache point, so they run uncached.
+    """
+    if config.prompt_cache is None:
+        return {}
+    model_id = config.model_id.lower()
+    if "claude" not in model_id and "anthropic" not in model_id:
+        logger.info("Prompt caching skipped: %s is not a Claude model", config.model_id)
+        return {}
+    control = {"type": "ephemeral", "ttl": config.prompt_cache.ttl}
+    logger.info("Prompt caching enabled for LiteLlm (ttl=%s)", config.prompt_cache.ttl)
+    return {"cache_control_injection_points": [
+        {"location": "message", "role": "system", "control": control},
+        {"location": "message", "index": -1, "control": control},
+    ]}
+
+
 def build_model(config: AgentConfig) -> str | BaseLlm:
     """Instantiate the ADK model selected by ``config.provider``.
 
@@ -77,8 +100,9 @@ def build_model(config: AgentConfig) -> str | BaseLlm:
                 aws_region_name=region,
                 guardrailConfig=guardrail_config,
                 llm_client=GuardrailTraceClient(),
+                **_prompt_cache_kwargs(config),
             )
-        return LiteLlm(model=f"bedrock/{config.model_id}", aws_region_name=region)
+        return LiteLlm(model=f"bedrock/{config.model_id}", aws_region_name=region, **_prompt_cache_kwargs(config))
 
     if provider not in ("openai", "anthropic", "litellm"):
         raise ValueError(f"Unsupported model provider: '{provider}'")

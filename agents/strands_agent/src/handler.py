@@ -44,6 +44,7 @@ from src.config import AgentConfig, GuardrailConfig, MCPServerConfig, AuthConfig
 from src.agent import _build_model, attach_mcp_tools, build_agent
 from src.integrations.approval import NON_INTERACTIVE_STATE_KEY, ApprovalHook
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
+from src.integrations.run_limits import RunLimiter, effective_limits
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -454,6 +455,9 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
     # Guardrail observation for this invocation (enforce: trace/stop reason;
     # monitor: ApplyGuardrail on input, started now so the model isn't delayed).
     guardrail_session = _new_guardrail_session(guardrail, session_id)
+    # Per-run limits (issue #97): Loom's narrowed values, clamped again to
+    # this agent's own ceilings.
+    run_limiter = RunLimiter(effective_limits(payload.get("run_limits"), _config.run_limits if _config else None))
     if guardrail_session:
         guardrail_session.start_input(agent_input)
 
@@ -473,7 +477,12 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                     # see https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-configure.html.
                     span.set_attribute("session.id", session_id)
                     result = None
-                    stream = agent.stream_async(agent_input, invocation_state={"session_id": session_id, "actor_id": actor_id})
+                    run_limiter.start()
+                    stream = agent.stream_async(
+                        agent_input,
+                        invocation_state={"session_id": session_id, "actor_id": actor_id},
+                        **run_limiter.stream_kwargs(),
+                    )
                     async for event in stream:
                         if guardrail_session:
                             for g_event in guardrail_session.poll() + guardrail_session.observe_stream_event(event):
@@ -517,6 +526,10 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                     if usage_event:
                         await queue.put(usage_event)
 
+                    limit_event = run_limiter.limit_event(result)
+                    if limit_event:
+                        await queue.put(limit_event)
+
                     if result and getattr(result, "stop_reason", None) == "interrupt":
                         interrupts = getattr(result, "interrupts", [])
                         logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -530,6 +543,7 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent task error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 await queue.put({"_error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__})
             finally:
+                run_limiter.stop()
                 # A failed leg reports the model calls it made, after its _error.
                 if not leg_usage_sent:
                     usage_event = leg_usage.event()
@@ -554,7 +568,12 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
             leg_usage_sent = False
             try:
                 result = None
-                stream = agent.stream_async(agent_input, invocation_state={"session_id": session_id, "actor_id": actor_id})
+                run_limiter.start()
+                stream = agent.stream_async(
+                    agent_input,
+                    invocation_state={"session_id": session_id, "actor_id": actor_id},
+                    **run_limiter.stream_kwargs(),
+                )
                 async for event in stream:
                     if guardrail_session:
                         for g_event in guardrail_session.poll() + guardrail_session.observe_stream_event(event):
@@ -600,6 +619,10 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 if usage_event:
                     yield usage_event
 
+                limit_event = run_limiter.limit_event(result)
+                if limit_event:
+                    yield limit_event
+
                 if result and getattr(result, "stop_reason", None) == "interrupt":
                     interrupts = getattr(result, "interrupts", [])
                     logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -614,6 +637,8 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent stream error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 yield f"\n\nError: {detail}"
+            finally:
+                run_limiter.stop()
             if not leg_usage_sent:
                 # A failed leg still reports the model calls it made.
                 usage_event = leg_usage.event()
@@ -743,6 +768,9 @@ async def ws_invoke(websocket, context) -> None:
             guardrail_session = _new_guardrail_session(guardrail, session_id)
             if guardrail_session:
                 guardrail_session.start_input(prompt)
+            # This channel carries no per-call limits; the agent's own
+            # ceilings still apply (issue #97).
+            ws_limiter = RunLimiter(effective_limits(data.get("run_limits"), _config.run_limits if _config else None))
 
             # Run agent in executor so we can receive messages concurrently
             loop = asyncio.get_event_loop()
@@ -753,9 +781,11 @@ async def ws_invoke(websocket, context) -> None:
                 # approval hook refuses gated tools for the run instead of
                 # interrupting (see ApprovalHook._check_approval).
                 agent.state.set(NON_INTERACTIVE_STATE_KEY, True)
+                ws_limiter.start()
                 try:
-                    result = agent(p)
+                    result = agent(p, **ws_limiter.stream_kwargs())
                 finally:
+                    ws_limiter.stop()
                     agent.state.delete(NON_INTERACTIVE_STATE_KEY)
                 run_state["stopped"] = _guardrail_stopped(result)
                 return str(result)

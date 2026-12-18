@@ -26,6 +26,9 @@ All runtime configuration is injected via environment variables sourced from `et
 | `LOG_LEVEL` | Backend log level | `info` |
 | `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` | Idle timeout for session liveness detection | `300` |
 | `LOOM_SESSION_MAX_LIFETIME_SECONDS` | Maximum session lifetime | `3600` |
+| `LOOM_DEFAULT_MAX_ITERATIONS` | Run-limit ceiling for agents whose owner leaves max iterations unset (issue #97); `0` = no limit | `75` |
+| `LOOM_DEFAULT_TIMEOUT_SECONDS` | Run-limit ceiling for an unset timeout, in seconds; `0` = no limit | `3600` |
+| `LOOM_DEFAULT_MAX_OUTPUT_TOKENS` | Run-limit ceiling for unset output tokens per run; unset = no limit | — |
 | `AWS_REGION` | AWS region for deployments | `us-east-1` |
 | `LOOM_ARTIFACT_BUCKET` | S3 bucket for agent deployment artifacts | — |
 | `MEMORY_NAME` | Default memory resource name | `loom_memory` |
@@ -669,6 +672,17 @@ Memory resources are stored in `AGENT_CONFIG_JSON` under `integrations.memory.re
 - Only Claude model IDs are cached. Other models run uncached.
 - The request is refused with 422 for managed agents and for other providers, because no cache points would be placed.
 
+**Run limits and allowed tools (issue #97).** The owner sets per-run ceilings on create or redeploy with `run_limits: {"max_iterations", "timeout_seconds", "max_output_tokens"}` (each optional, `>= 1`), for custom and managed agents alike.
+- A limit the owner leaves unset gets Loom's default: `LOOM_DEFAULT_MAX_ITERATIONS` (75), `LOOM_DEFAULT_TIMEOUT_SECONDS` (3600), `LOOM_DEFAULT_MAX_OUTPUT_TOKENS` (none). These match AgentCore's harness defaults. `GET /api/agents/defaults` returns them as `run_limits`.
+- Configured with `P_RUN_LIMIT_MAX_ITERATIONS`, `P_RUN_LIMIT_TIMEOUT_SECONDS` and `P_RUN_LIMIT_MAX_OUTPUT_TOKENS` in `etc/environment.sh` (see `etc/environment.sh.example`). Locally they become the `LOOM_DEFAULT_*` exports. `make ecs.deploy` passes them as the `backend/iac/ecs.yaml` parameters `pDefaultMaxIterations`, `pDefaultTimeoutSeconds` and `pDefaultMaxOutputTokens` (defaults `75`, `3600` and empty), which set the same env vars on the task.
+- Bounds: 10,000 iterations, 8 hours, 10,000,000 output tokens. Anything above is refused with 422.
+- The resolved ceilings are stored in `AGENT_CONFIG_JSON` as `run_limits`, returned on `AgentResponse.run_limits`, and carried through export and import. Custom agents read them from their config, so the runtime enforces them even when it's invoked without Loom.
+- Managed agents also get them as the harness's `maxIterations`, `timeoutSeconds` and `maxTokens` on `CreateHarness` / `UpdateHarness`. `max_output_tokens` is the harness-level `maxTokens`, a budget across the run's model calls. The per-call cap is still the model config's `harness_max_tokens`.
+- On redeploy, a request that omits `run_limits` keeps the agent's stored ceilings, and one that omits `allowed_tools` keeps the stored list, so a client that doesn't know these fields can't reset them or widen a managed agent's tools (the rule from #147). Sending `null` resets to the defaults, or to every tool. The form always sends both.
+- The older `harness_max_iterations` field still works; `run_limits.max_iterations` wins when both are sent. Agents deployed before #97 fall back to `harness_config.max_iterations`, then the defaults.
+- `UpdateHarness` keeps any field it isn't sent, so clearing an output-token cap on redeploy leaves the harness's previous cap in place. Invocations through Loom still send the cleared value.
+- `allowed_tools` (managed agents only) is the harness's `allowedTools`: tool names, `*`, `@builtin` (the built-in `shell` and file tools), `@<server>` or `@<server>/<tool>`, up to 64 entries of up to 64 characters. Omitted means every tool. When human confirmation is on, `user_confirmation` is always added, so approvals can't be switched off by leaving it out. Custom agents get 422: their tools are exactly what they're deployed with. Stored as `allowed_tools` in `AGENT_CONFIG_JSON` and returned on `AgentResponse.allowed_tools`.
+
 **`GET /api/agents` response includes:**
 - `tags` — resolved tags (profile values + policy defaults) stored on the agent record
 - `model_id` — extracted from the agent's `AGENT_CONFIG_JSON` config entry
@@ -1028,9 +1042,21 @@ data: {"name": "mcp_server___tool_name"}
 event: session_end
 data: {"session_id": "uuid-...", "invocation_id": "uuid-...", "qualifier": "DEFAULT", "client_invoke_time": 1708000000.123, "client_done_time": 1708000002.456, "client_duration_ms": 2333.0, "cold_start_latency_ms": 500.0, "agent_start_time": 1708000000.623, "input_tokens": 25, "output_tokens": 150, "cache_read_input_tokens": 6183, "cache_write_input_tokens": 71, "model_calls": 2, "usage_source": "agent_reported", "estimated_cost": 0.004389}
 
+event: limit_reached
+data: {"limit": "max_iterations", "stop_reason": "limit_turns"}
+
 event: error
 data: {"message": "Invocation failed: ..."}
 ```
+
+**Per-run limits (issue #97).** The invoke body takes optional `max_iterations`, `timeout_seconds` and `max_output_tokens` (each `>= 1`). Each one can lower the agent's ceiling for this run but never raise it: a higher value is held at the ceiling. Unset values use the ceiling.
+- `session_start` reports the result as `run_limits` (the effective limits) and `run_limits_clamped` (the fields that asked for more than the ceiling).
+- Custom agents receive the effective limits as `run_limits` in the payload, on the prompt and on every approval or elicitation resume. The runtime clamps them to its own config again.
+- Managed agents get them as `InvokeHarness` `maxIterations`, `timeoutSeconds` and `maxTokens`, on the invoke and the resume. On `InvokeHarness` these override the harness's own values, raising as well as lowering (seen live), so Loom's clamping is what holds the ceiling. A caller with AWS credentials who calls `InvokeHarness` directly isn't held to it.
+- `allowed_tools` (managed agents only) narrows the agent's allowed tools for this run. Each entry must be covered by the agent's list (`*` covers everything, `@server` covers `@server/<tool>`); anything else is 400. `user_confirmation` is kept when the agent has it. A custom agent sent `allowed_tools` returns 400. `session_start` includes the list that was sent.
+- Limits are per leg: a prompt, or one approval resume, starts its count again. Every runtime checks them between model calls, so a call already under way finishes, and a run can go a little past its output-token budget or timeout.
+- `limit_reached` is sent when a limit ended the run, after the leg's usage. `limit` is `max_iterations`, `timeout_seconds` or `max_output_tokens`. `stop_reason` is the runtime's own (Strands `limit_turns`, `limit_output_tokens` or `cancelled`; the harness's `max_iterations_exceeded`, `timeout_exceeded` or `max_output_tokens_exceeded`; ADK reports the harness names). Loom relays only those two fields.
+- The WebSocket invoke path sends no per-run limits, so the agent's configured ceilings apply.
 
 The `tool_use` event is emitted when the agent invokes a tool during streaming. The `name` field contains the tool name as reported by the Strands SDK (may include MCP server prefix in `server___tool` format).
 

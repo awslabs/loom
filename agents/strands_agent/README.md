@@ -290,6 +290,18 @@ The optional top-level `guardrail` config key (absent or `null` = no guardrail) 
 
 The `BedrockModel` gets `CacheConfig(strategy="auto", ttl=<ttl>, system_prompt_ttl=True, tools_ttl=True)`, which caches the tools, the system prompt and the latest message, so each model call re-reads that prefix at the cache price. `auto` caches only Claude model IDs; other models run uncached. `ttl` is `5m` or `1h`, and any other value fails config loading.
 
+**Run limits (issue #97):** the optional top-level `run_limits` config key holds the owner's ceilings, which Loom writes at deploy time with its defaults filled in:
+
+```json
+"run_limits": {"max_iterations": 75, "timeout_seconds": 3600, "max_output_tokens": null}
+```
+
+- Each invocation's payload may carry `run_limits` with the same fields. Values above the config's ceiling are lowered to it, so a caller that reaches the runtime without Loom can't raise them either. `src/integrations/run_limits.py` does the clamping.
+- `max_iterations` and `max_output_tokens` become `stream_async(limits={"turns", "output_tokens"})`, which Strands checks at turn boundaries. The timeout is a `threading.Timer` that sets `stream_async`'s `cancel_signal`.
+- A run ended by a limit emits `{"limit_reached": {"limit": ..., "stop_reason": ...}}` after the usage event. Stop reasons are `limit_turns`, `limit_output_tokens` and `cancelled`.
+- Limits apply per leg: a prompt, or one approval resume. The WebSocket path applies the configured ceilings, or the payload's `run_limits` when sent.
+- Needs `strands-agents>=1.62.0`.
+
 ### Observability (OTEL)
 
 The agent emits OpenTelemetry traces and metrics via the AWS Distro for OpenTelemetry (ADOT).

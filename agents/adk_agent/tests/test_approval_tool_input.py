@@ -75,7 +75,7 @@ class TestResumeDeniesOversizedInput(unittest.IsolatedAsyncioTestCase):
     async def _resume(self, too_large: bool, answer: str) -> dict:
         captured: dict = {}
 
-        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None):
+        async def fake_run_turn(session_id, actor_id, content, runtime_model_id=None, **kwargs):
             captured["response"] = content.parts[0].function_response.response
             yield "resumed"
 

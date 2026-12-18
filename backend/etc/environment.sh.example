@@ -47,6 +47,19 @@ LOOM_GUARDRAIL_VERSION=$(P_GUARDRAIL_VERSION)
 LOOM_GUARDRAIL_MODE=$(P_GUARDRAIL_MODE)
 LOOM_GUARDRAIL_LOCKED=$(P_GUARDRAIL_LOCKED)
 
+# Run-limit defaults (issue #97): the ceiling an agent gets for any run limit
+# its owner leaves unset at deploy. Callers can lower an agent's ceilings per
+# invocation, never raise them. 75 iterations and 3600 seconds match
+# AgentCore's own harness defaults. An empty output-token value means no
+# output cap (also the harness default); 0 turns a limit off. P_* values
+# also feed the ECS stack parameters (make ecs.deploy).
+P_RUN_LIMIT_MAX_ITERATIONS=75
+P_RUN_LIMIT_TIMEOUT_SECONDS=3600
+P_RUN_LIMIT_MAX_OUTPUT_TOKENS=
+LOOM_DEFAULT_MAX_ITERATIONS=$(P_RUN_LIMIT_MAX_ITERATIONS)
+LOOM_DEFAULT_TIMEOUT_SECONDS=$(P_RUN_LIMIT_TIMEOUT_SECONDS)
+LOOM_DEFAULT_MAX_OUTPUT_TOKENS=$(P_RUN_LIMIT_MAX_OUTPUT_TOKENS)
+
 # Exports
 export AWS_PROFILE
 export AWS_REGION
@@ -63,6 +76,9 @@ export LOOM_GUARDRAIL_ID
 export LOOM_GUARDRAIL_VERSION
 export LOOM_GUARDRAIL_MODE
 export LOOM_GUARDRAIL_LOCKED
+export LOOM_DEFAULT_MAX_ITERATIONS
+export LOOM_DEFAULT_TIMEOUT_SECONDS
+export LOOM_DEFAULT_MAX_OUTPUT_TOKENS
 
 # RDS stack configuration
 P_RDS_STACK=loom-rds

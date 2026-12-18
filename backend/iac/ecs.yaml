@@ -77,6 +77,21 @@ Parameters:
     Description: When true, agents cannot opt out of the default guardrail
     Default: "false"
     AllowedValues: ["true", "false"]
+  pDefaultMaxIterations:
+    Type: String
+    Description: Run-limit ceiling (model calls per invocation) for agents whose owner leaves it unset; 0 = no limit
+    Default: "75"
+    AllowedPattern: "^[0-9]*$"
+  pDefaultTimeoutSeconds:
+    Type: String
+    Description: Run-limit ceiling (seconds per invocation) for agents whose owner leaves it unset; 0 = no limit
+    Default: "3600"
+    AllowedPattern: "^[0-9]*$"
+  pDefaultMaxOutputTokens:
+    Type: String
+    Description: Run-limit ceiling (output tokens per invocation) for agents whose owner leaves it unset; empty = no limit
+    Default: ""
+    AllowedPattern: "^[0-9]*$"
   pLitellmProxyBaseUrl:
     Type: String
     Description: Agent Base URL of the deployed LiteLLM proxy — what deployed agents/harnesses call at runtime (leave empty to disable). Also used by the backend for its own model discovery when pLitellmDiscoveryBaseUrl is empty.
@@ -625,6 +640,12 @@ Resources:
               Value: !Ref pGuardrailMode
             - Name: LOOM_GUARDRAIL_LOCKED
               Value: !Ref pGuardrailLocked
+            - Name: LOOM_DEFAULT_MAX_ITERATIONS
+              Value: !Ref pDefaultMaxIterations
+            - Name: LOOM_DEFAULT_TIMEOUT_SECONDS
+              Value: !Ref pDefaultTimeoutSeconds
+            - Name: LOOM_DEFAULT_MAX_OUTPUT_TOKENS
+              Value: !Ref pDefaultMaxOutputTokens
             - Name: LOOM_LITELLM_PROXY_BASE_URL
               Value: !Ref pLitellmProxyBaseUrl
             - Name: LOOM_LITELLM_DISCOVERY_BASE_URL

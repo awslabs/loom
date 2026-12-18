@@ -49,6 +49,7 @@ from typing import Any, AsyncGenerator, Optional
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
 
 from google.adk.agents import LlmAgent
+from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
@@ -60,6 +61,13 @@ from src.config import AgentConfig, GuardrailConfig, load_config
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
 from src.integrations.tool_input_display import format_tool_input
 from src.integrations.usage import LegUsage
+from src.integrations.run_limits import (
+    RunLimiter,
+    RunLimitsPlugin,
+    current_limiter,
+    effective_limits,
+    is_limit_response,
+)
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -132,7 +140,9 @@ async def _get_runner() -> Runner:
             app_name=_APP_NAME,
             agent=_agent,
             session_service=_session_service,
-            plugins=_plugins,
+            # Run limits only answer before_model_callback, so going first
+            # doesn't put them ahead of the approval plugin's tool checks.
+            plugins=[RunLimitsPlugin(), *_plugins],
         )
         logger.info("Agent initialized successfully")
     return _runner
@@ -255,6 +265,7 @@ async def _run_turn(
     content: Optional[types.Content],
     runtime_model_id: Optional[str] = None,
     guardrail_request: Any = None,
+    run_limits_request: Any = None,
 ) -> AsyncGenerator[Any, None]:
     """Run one turn of the agent against the given session, yielding events
     in the same shapes Strands' handler yields (text tokens, tool_use dicts,
@@ -263,6 +274,10 @@ async def _run_turn(
     ``guardrail_request`` is the payload's optional ``guardrail`` override
     (Contract 2). It is validated here, after the config is loaded, and a
     rejected request yields the error text without calling the model.
+
+    ``run_limits_request`` is the payload's ``run_limits`` (issue #97),
+    clamped to the config's ceilings. A limit ends the turn with a
+    ``limit_reached`` event after the usage event.
     """
     runner = await _get_runner()
 
@@ -292,64 +307,84 @@ async def _run_turn(
         if guardrail_session.is_enforce:
             capture_token = start_trace_capture()
 
-    run_config = RunConfig(streaming_mode=StreamingMode.SSE)
     saw_any_partial = False
     leg_usage = LegUsage()
     confirmations: list[dict[str, Any]] = []
+    run_limiter = RunLimiter(
+        effective_limits(run_limits_request, _config.run_limits if _config is not None else None),
+        output_tokens=lambda: leg_usage.output_tokens,
+    )
+    max_llm_calls = run_limiter.max_llm_calls()
+    run_config = RunConfig(
+        streaming_mode=StreamingMode.SSE,
+        **({"max_llm_calls": max_llm_calls} if max_llm_calls else {}),
+    )
+    limiter_token = current_limiter.set(run_limiter)
+    run_limiter.start()
 
     try:
-        async for event in runner.run_async(
-            user_id=actor_id,
-            session_id=session.id,
-            new_message=content,
-            run_config=run_config,
-        ):
-            leg_usage.observe(event)
-            if guardrail_session:
-                for g_event in guardrail_session.poll() + guardrail_session.observe_model_calls(drain_trace_records()):
-                    yield g_event
+        try:
+            async for event in runner.run_async(
+                user_id=actor_id,
+                session_id=session.id,
+                new_message=content,
+                run_config=run_config,
+            ):
+                leg_usage.observe(event)
+                if guardrail_session:
+                    for g_event in guardrail_session.poll() + guardrail_session.observe_model_calls(drain_trace_records()):
+                        yield g_event
 
-            if event.error_message:
-                if guardrail_session and guardrail_session.is_enforce and _is_safety_stop(event):
-                    # Guardrail intervention (LiteLLM maps guardrail_intervened
-                    # to content_filter -> SAFETY): reported as a guardrail
-                    # event, and the guardrail's blocked message is surfaced
-                    # as text below instead of an error.
-                    safety_stop = True
-                else:
-                    logger.warning("Agent event error session_id=%s: %s", session_id, event.error_message)
-                    yield f"\n\nError: {event.error_message}"
+                if is_limit_response(event):
+                    # The plugin's stand-in for the model call it stopped;
+                    # reported as limit_reached below, not as model text.
                     continue
 
-            confirmation = _extract_confirmation_request(event.content)
-            if confirmation:
-                logger.info("Agent paused for confirmation: id=%s tool=%s", confirmation["id"], confirmation["name"])
-                # Held to the end of the turn (the run pauses here anyway), so
-                # usage goes out first: Loom waits for the approval as soon as
-                # it reads an interrupt, holding this stream open.
-                confirmations.append(confirmation)
-                continue
+                if event.error_message:
+                    if guardrail_session and guardrail_session.is_enforce and _is_safety_stop(event):
+                        # Guardrail intervention (LiteLLM maps guardrail_intervened
+                        # to content_filter -> SAFETY): reported as a guardrail
+                        # event, and the guardrail's blocked message is surfaced
+                        # as text below instead of an error.
+                        safety_stop = True
+                    else:
+                        logger.warning("Agent event error session_id=%s: %s", session_id, event.error_message)
+                        yield f"\n\nError: {event.error_message}"
+                        continue
 
-            tool_use = _extract_tool_use(event.content)
-            if tool_use:
-                logger.info("Tool call detected: %s", tool_use["name"])
-                yield {"tool_use": tool_use}
-                continue
+                confirmation = _extract_confirmation_request(event.content)
+                if confirmation:
+                    logger.info("Agent paused for confirmation: id=%s tool=%s", confirmation["id"], confirmation["name"])
+                    # Held to the end of the turn (the run pauses here anyway), so
+                    # usage goes out first: Loom waits for the approval as soon as
+                    # it reads an interrupt, holding this stream open.
+                    confirmations.append(confirmation)
+                    continue
 
-            text = _extract_text(event.content)
-            if text and (event.partial or not saw_any_partial):
-                # Non-partial text is only yielded when no partial deltas
-                # were seen: some model backends (e.g. non-streaming
-                # providers routed through LiteLlm) never emit partial=True
-                # deltas at all — only a single complete event. Yield it in
-                # that case so text isn't silently dropped; once any partial
-                # delta has been seen this turn, the final aggregated event
-                # is assumed to duplicate that text and is not re-yielded.
-                if guardrail_session:
-                    guardrail_session.record_output(text)
-                yield text
-            if event.partial:
-                saw_any_partial = True
+                tool_use = _extract_tool_use(event.content)
+                if tool_use:
+                    logger.info("Tool call detected: %s", tool_use["name"])
+                    yield {"tool_use": tool_use}
+                    continue
+
+                text = _extract_text(event.content)
+                if text and (event.partial or not saw_any_partial):
+                    # Non-partial text is only yielded when no partial deltas
+                    # were seen: some model backends (e.g. non-streaming
+                    # providers routed through LiteLlm) never emit partial=True
+                    # deltas at all — only a single complete event. Yield it in
+                    # that case so text isn't silently dropped; once any partial
+                    # delta has been seen this turn, the final aggregated event
+                    # is assumed to duplicate that text and is not re-yielded.
+                    if guardrail_session:
+                        guardrail_session.record_output(text)
+                    yield text
+                if event.partial:
+                    saw_any_partial = True
+        except LlmCallsLimitExceededError:
+            # ADK's own backstop (one call past the plugin's limit).
+            logger.info("ADK max_llm_calls reached session_id=%s", session_id)
+            run_limiter.mark("max_iterations")
 
         if guardrail_session:
             remaining = guardrail_session.observe_model_calls(drain_trace_records())
@@ -364,15 +399,26 @@ async def _run_turn(
         usage_event = leg_usage.event()
         if usage_event:
             yield usage_event
+        limit_event = run_limiter.limit_event()
+        if limit_event:
+            yield limit_event
         for confirmation in confirmations:
             yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
     else:
         usage_event = leg_usage.event()
         if usage_event:
             yield usage_event
+        limit_event = run_limiter.limit_event()
+        if limit_event:
+            yield limit_event
         for confirmation in confirmations:
             yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
     finally:
+        try:
+            current_limiter.reset(limiter_token)
+        except ValueError:
+            # Generator finalised from a different context; nothing to reset.
+            pass
         if capture_token is not None:
             try:
                 stop_trace_capture(capture_token)
@@ -440,7 +486,10 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
             response_value = "n"
 
         content = _build_confirmation_response_content(interrupt_id, response_value)
-        async for event in _run_turn(session_id, actor_id, content, runtime_model_id, **guardrail_kwargs):
+        async for event in _run_turn(
+            session_id, actor_id, content, runtime_model_id,
+            run_limits_request=payload.get("run_limits"), **guardrail_kwargs,
+        ):
             yield event
         return
 
@@ -461,7 +510,10 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
     prompt = payload.get("prompt", "")
     logger.info("Processing invocation session_id=%s actor_id=%s model=%s", session_id, actor_id, runtime_model_id or "default")
     content = types.Content(role="user", parts=[types.Part(text=prompt)]) if prompt else None
-    async for event in _run_turn(session_id, actor_id, content, runtime_model_id, **guardrail_kwargs):
+    async for event in _run_turn(
+            session_id, actor_id, content, runtime_model_id,
+            run_limits_request=payload.get("run_limits"), **guardrail_kwargs,
+        ):
         yield event
 
 
@@ -508,7 +560,10 @@ async def ws_invoke(websocket, context) -> None:
 
             result_chunks: list[str] = []
             rejected = False
-            async for event in _run_turn(session_id, actor_id, content, runtime_model_id, **_guardrail_kwargs(data)):
+            async for event in _run_turn(
+                session_id, actor_id, content, runtime_model_id,
+                run_limits_request=data.get("run_limits"), **_guardrail_kwargs(data),
+            ):
                 if event == GUARDRAIL_NOT_ALLOWED_MESSAGE:
                     rejected = True
                     await websocket.send_json({"type": "error", "content": GUARDRAIL_NOT_ALLOWED_TEXT})

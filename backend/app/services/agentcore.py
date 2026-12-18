@@ -94,6 +94,7 @@ def invoke_agent(
     elicitation_response: dict[str, Any] | None = None,
     user_access_token: str | None = None,
     guardrail: dict[str, str] | None = None,
+    run_limits: dict[str, int | None] | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """
     Invoke an AgentCore Runtime agent and stream the response.
@@ -144,6 +145,10 @@ def invoke_agent(
             "guardrail_id": guardrail.get("guardrail_id", ""),
             "guardrail_version": guardrail.get("guardrail_version", "DRAFT"),
         }
+    if run_limits:
+        # Effective per-run limits (issue #97), already narrowed to the
+        # agent's ceilings. The agent clamps them to its own config again.
+        payload["run_limits"] = run_limits
     payload_bytes = json.dumps(payload).encode('utf-8')
 
     params: dict[str, Any] = {

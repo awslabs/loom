@@ -41,6 +41,19 @@ import {
 } from "@/lib/guardrails";
 import type { GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, PromptCacheTtl, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
 import { groupModels } from "@/lib/models";
+import {
+  DEFAULT_MAX_ITERATIONS,
+  DEFAULT_TIMEOUT_SECONDS,
+  EMPTY_RUN_LIMIT_INPUTS,
+  allowedToolsError,
+  buildRunLimits,
+  defaultLimitPlaceholder,
+  parseAllowedTools,
+  runLimitInputsFromManifest,
+  runLimitsError,
+  runLimitsSummary,
+  type RunLimitInputs,
+} from "@/lib/runLimits";
 import { toast } from "sonner";
 
 function humanizeSeconds(value: string): string {
@@ -262,8 +275,22 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const [tagProfiles, setTagProfiles] = useState<TagProfile[]>([]);
   const [selectedTagProfileId, setSelectedTagProfileId] = useState<string | undefined>(undefined);
 
+  // Per-run ceilings (issue #97); blank = Loom's default.
+  const [runLimitInputs, setRunLimitInputs] = useState<RunLimitInputs>(EMPTY_RUN_LIMIT_INPUTS);
+  const setRunLimit = (key: keyof RunLimitInputs, value: string) => setRunLimitInputs((cur) => ({ ...cur, [key]: value }));
+  // Managed agents: allowedTools, comma- or line-separated; blank = every tool.
+  const [allowedToolsText, setAllowedToolsText] = useState("");
+  // Applies a manifest's `run_limits` / `allowed_tools` (export/import and edit prefill).
+  const applyRunLimits = (parsed: Record<string, unknown>) => {
+    setRunLimitInputs(runLimitInputsFromManifest(parsed));
+    // user_confirmation is added back automatically while human confirmation is on.
+    const tools = Array.isArray(parsed.allowed_tools)
+      ? parsed.allowed_tools.filter((t): t is string => typeof t === "string" && t !== "user_confirmation")
+      : [];
+    setAllowedToolsText(tools.join(", "));
+  };
+
   // Harness-specific state
-  const [harnessMaxIterations, setHarnessMaxIterations] = useState("");
   const [harnessMaxTokens, setHarnessMaxTokens] = useState("");
   const [enableHumanConfirmation, setEnableHumanConfirmation] = useState(false);
   const [confirmationPolicy, setConfirmationPolicy] = useState("Ask the user to confirm before performing any destructive, irreversible, or high-impact action. Always call this tool before deleting data, modifying production resources, or executing financial transactions.");
@@ -433,7 +460,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
-      if (parsed.max_iterations != null) setHarnessMaxIterations(String(parsed.max_iterations));
+      applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy as string);
@@ -575,7 +602,12 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     validateLifecycle("max", value);
   };
 
-  const hasValidationErrors = nameError !== "" || idleTimeoutError !== "" || maxLifetimeError !== "";
+  const runLimitsProblem = runLimitsError(runLimitInputs);
+  const runLimitsRequest = buildRunLimits(runLimitInputs);
+  const allowedToolsList = parseAllowedTools(allowedToolsText);
+  const allowedToolsProblem = deploymentType === "managed" ? allowedToolsError(allowedToolsList) : null;
+  const hasValidationErrors = nameError !== "" || idleTimeoutError !== "" || maxLifetimeError !== ""
+    || runLimitsProblem !== null || allowedToolsProblem !== null;
   // loom:group is what authorization is keyed on, so the API refuses a create
   // without it — block the deploy rather than surface a 400.
   const missingGroupTag = !tagValues["loom:group"];
@@ -718,7 +750,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
-      if (parsed.max_iterations != null) setHarnessMaxIterations(String(parsed.max_iterations));
+      applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy);
@@ -752,6 +784,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     switch (i) {
       case 1: return !!name.trim() && !nameError && !!modelId && !guardrailError;
       case 2: return !!selectedRoleId;
+      case 3: return !runLimitsProblem && !allowedToolsProblem;
       case 4: return !idleTimeoutError && !maxLifetimeError;
       default: return true;
     }
@@ -823,8 +856,9 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       if (auth) result.authorizer = auth.name;
     }
     if (promptCacheRequest) result.prompt_cache = promptCacheRequest;
+    if (runLimitsRequest) result.run_limits = runLimitsRequest;
     if (deploymentType === "managed") {
-      if (harnessMaxIterations) result.max_iterations = parseInt(harnessMaxIterations, 10);
+      if (allowedToolsList) result.allowed_tools = allowedToolsList;
       if (harnessMaxTokens) result.max_tokens = parseInt(harnessMaxTokens, 10);
       if (enableHumanConfirmation) {
         result.human_confirmation = true;
@@ -899,6 +933,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     setCodeInterpreterRoleId("");
     setPromptCacheEnabled(false);
     setPromptCacheTtl("5m");
+    setRunLimitInputs(EMPTY_RUN_LIMIT_INPUTS);
+    setAllowedToolsText("");
     guardrailSelectionTouched.current = false;
     setGuardrailSelection(initialGuardrailSelection(guardrailDefault) ?? "default");
     setGuardrailConfig(emptyGuardrailConfig());
@@ -950,7 +986,9 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         tags: Object.fromEntries(
           Object.entries(tagValues).filter(([, v]) => v.trim() !== "")
         ),
-        harness_max_iterations: harnessMaxIterations ? parseInt(harnessMaxIterations, 10) : null,
+        harness_max_iterations: null,
+        run_limits: runLimitsRequest ?? null,
+        allowed_tools: allowedToolsList,
         harness_max_tokens: harnessMaxTokens ? parseInt(harnessMaxTokens, 10) : null,
         code_interpreter_enabled: codeInterpreterEnabled,
         code_interpreter_region: codeInterpreterRegion,
@@ -1033,6 +1071,9 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       const deployGuardrail = buildGuardrailRequest(guardrailSelection, guardrailConfig, guardrailAvail, guardrailDefault);
       if (deployGuardrail) request.guardrail = deployGuardrail;
       if (promptCacheRequest) request.prompt_cache = promptCacheRequest;
+      // Always sent: on a redeploy an omitted field keeps the stored limits, and
+      // blank inputs here mean Loom's defaults.
+      request.run_limits = runLimitsRequest ?? null;
       await onDeploy(request);
       setSelectedAllowedModelIds([]);
       resetFormFields();
@@ -1465,13 +1506,10 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                   <h4 className="text-sm font-medium">Managed agent parameters</h4>
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="text-xs text-muted-foreground">Max Iterations</label>
-                      <Input type="number" placeholder="Defaults to 75" value={harnessMaxIterations} onChange={(e) => setHarnessMaxIterations(e.target.value)} min={1} />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs text-muted-foreground">Max Tokens</label>
+                      <label className="text-xs text-muted-foreground">Max tokens per model call</label>
                       <Input type="number" placeholder="Model default" value={harnessMaxTokens} onChange={(e) => setHarnessMaxTokens(e.target.value)} min={1} />
                     </div>
+                    <p className="self-end text-[11px] text-muted-foreground">Iteration, time and output-token limits for a whole run are under Tools &amp; memory &rarr; Run limits.</p>
                   </div>
                   <div className="space-y-2">
                     <div className="flex items-center gap-2">
@@ -1997,6 +2035,37 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 </section>
               )}
 
+              <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                <span className="space-y-0.5">
+                  <span className="block text-sm font-medium">Run limits</span>
+                  <span className="block text-[11.5px] text-muted-foreground">Ceilings for each invocation. A caller can lower them for one run but never raise them. Blank uses Loom&apos;s default.</span>
+                </span>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-iterations" className="text-xs text-muted-foreground">Max iterations</label>
+                    <Input id="run-limit-iterations" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.max_iterations, DEFAULT_MAX_ITERATIONS)} value={runLimitInputs.maxIterations} onChange={(e) => setRunLimit("maxIterations", e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-timeout" className="text-xs text-muted-foreground">Timeout (seconds)</label>
+                    <Input id="run-limit-timeout" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.timeout_seconds, DEFAULT_TIMEOUT_SECONDS)} value={runLimitInputs.timeoutSeconds} onChange={(e) => setRunLimit("timeoutSeconds", e.target.value)} />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="run-limit-output" className="text-xs text-muted-foreground">Max output tokens</label>
+                    <Input id="run-limit-output" inputMode="numeric" placeholder={defaultLimitPlaceholder(defaults.run_limits?.max_output_tokens, null)} value={runLimitInputs.maxOutputTokens} onChange={(e) => setRunLimit("maxOutputTokens", e.target.value)} />
+                  </div>
+                </div>
+                <p className="text-[11px] text-muted-foreground">Iterations are model calls. Output tokens count across every model call in the run. Limits are checked between model calls, so a run can go slightly past one.</p>
+                {runLimitsProblem && <p className="text-[11px] text-destructive">{runLimitsProblem}</p>}
+                {deploymentType === "managed" && (
+                  <div className="space-y-1 border-t pt-2.5">
+                    <label htmlFor="allowed-tools" className="text-xs text-muted-foreground">Allowed tools</label>
+                    <Input id="allowed-tools" placeholder="All tools" value={allowedToolsText} onChange={(e) => setAllowedToolsText(e.target.value)} className="font-mono text-xs" />
+                    <p className="text-[11px] text-muted-foreground">Comma-separated: <span className="font-mono">@builtin</span> (shell, files), <span className="font-mono">@&lt;mcp server&gt;</span>, <span className="font-mono">@&lt;server&gt;/&lt;tool&gt;</span> or a tool name. Human confirmation stays allowed when it&apos;s on.</p>
+                    {allowedToolsProblem && <p className="text-[11px] text-destructive">{allowedToolsProblem}</p>}
+                  </div>
+                )}
+              </section>
+
               <section className="space-y-2">
                 <div className="flex items-center gap-2">
                   <h4 className="text-sm font-medium">Memory</h4>
@@ -2213,6 +2282,19 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           {" · "}{totalConnectedTools > 0 ? `${totalConnectedTools} tool${totalConnectedTools === 1 ? "" : "s"}` : "no tools"}
                           {" · "}CI {codeInterpreterEnabled ? "on" : "off"}
                           {promptCacheAvailable && <>{" · "}cache {promptCacheRequest ? promptCacheRequest.ttl : "off"}</>}
+                        </div>
+                        <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
+                      </div>
+
+                      <div className="grid grid-cols-[130px_minmax(0,1fr)_40px] items-baseline gap-3 px-4 py-3">
+                        <div className="text-sm font-semibold">Run limits</div>
+                        <div className="truncate font-mono text-[11.5px]">
+                          {runLimitsSummary({
+                            max_iterations: runLimitsRequest?.max_iterations ?? (defaults.run_limits ? defaults.run_limits.max_iterations : DEFAULT_MAX_ITERATIONS),
+                            timeout_seconds: runLimitsRequest?.timeout_seconds ?? (defaults.run_limits ? defaults.run_limits.timeout_seconds : DEFAULT_TIMEOUT_SECONDS),
+                            max_output_tokens: runLimitsRequest?.max_output_tokens ?? defaults.run_limits?.max_output_tokens ?? null,
+                          })}
+                          {deploymentType === "managed" && <>{" · "}{allowedToolsList ? `tools ${allowedToolsList.join(", ")}` : "all tools"}</>}
                         </div>
                         <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>

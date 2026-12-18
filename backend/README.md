@@ -70,6 +70,9 @@ Runtime configuration is sourced from `etc/environment.sh`:
 | `LOG_LEVEL` | Backend log level | `info` |
 | `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` | Session idle timeout for liveness detection | `300` |
 | `LOOM_SESSION_MAX_LIFETIME_SECONDS` | Maximum session lifetime | `3600` |
+| `LOOM_DEFAULT_MAX_ITERATIONS` | Run-limit ceiling for agents whose owner leaves max iterations unset (issue #97); `0` = no limit | `75` |
+| `LOOM_DEFAULT_TIMEOUT_SECONDS` | Run-limit ceiling for an unset timeout, in seconds; `0` = no limit | `3600` |
+| `LOOM_DEFAULT_MAX_OUTPUT_TOKENS` | Run-limit ceiling for unset output tokens per run; unset = no limit | — |
 | `AWS_REGION` | AWS region for deployments | `us-east-1` |
 | `LOOM_ARTIFACT_BUCKET` | S3 bucket for agent deployment artifacts | — |
 | `LOOM_COGNITO_USER_POOL_ID` | Cognito User Pool ID for user authentication | — |

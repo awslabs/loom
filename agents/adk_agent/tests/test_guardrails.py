@@ -561,7 +561,7 @@ class TestInvokePassesGuardrail(unittest.IsolatedAsyncioTestCase):
         requested = {"guardrail_id": "zzz999", "guardrail_version": "DRAFT"}
         with patch("src.handler._run_turn", side_effect=fake_run_turn):
             [e async for e in handler.invoke({"prompt": "hi", "guardrail": requested})]
-        self.assertEqual(captured, {"guardrail_request": requested})
+        self.assertEqual(captured, {"guardrail_request": requested, "run_limits_request": None})
 
 
 class TestResolveModelForInvocation(unittest.TestCase):
@@ -600,7 +600,7 @@ class TestWebSocketGuardrails(unittest.IsolatedAsyncioTestCase):
     async def test_rejection_sends_error(self) -> None:
         requested = {"guardrail_id": "evil", "guardrail_version": "1"}
         sent = await self._ws({"type": "prompt", "prompt": "hi", "guardrail": requested}, [GUARDRAIL_NOT_ALLOWED_MESSAGE])
-        self.assertEqual(self.captured, {"guardrail_request": requested})
+        self.assertEqual(self.captured, {"guardrail_request": requested, "run_limits_request": None})
         self.assertEqual(sent[0], {"type": "error", "content": GUARDRAIL_NOT_ALLOWED_TEXT})
         self.assertFalse(any(m.get("type") == "result" for m in sent))
 

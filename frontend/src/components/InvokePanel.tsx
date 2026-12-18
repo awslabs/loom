@@ -27,6 +27,7 @@ import { listConnectors, setUserApiKey, deleteUserApiKey } from "@/api/mcp";
 import { sendElicitationResponse, type StreamSegment } from "@/hooks/useInvoke";
 import { groupModels } from "@/lib/models";
 import { GuardrailNotice } from "@/components/GuardrailControls";
+import { LimitReachedNotice } from "@/components/RunLimitNotice";
 import { guardrailRefKey, guardrailRefLabel, guardrailSummariesFromDetails, invokableGuardrails } from "@/lib/guardrails";
 import { sumUsage, totalTokens as turnTokens, usageTooltip } from "@/lib/tokenUsage";
 import type { SessionResponse, AuthorizerCredential, ModelOption, ConnectorInfo, SSESessionStart, SSESessionEnd, GuardrailConfig, GuardrailDetails, GuardrailRef } from "@/api/types";
@@ -154,6 +155,9 @@ function LiveTurnBody({ agentId, segments, isStreaming }: { agentId: number; seg
     } else if (seg.type === "guardrail") {
       flushTools();
       blocks.push(<GuardrailNotice key={`guardrail-${i}`} event={seg.data} />);
+    } else if (seg.type === "limit_reached") {
+      flushTools();
+      blocks.push(<LimitReachedNotice key={`limit-${i}`} event={seg.data} limits={seg.limits} />);
     } else {
       flushTools();
       blocks.push(<MarkdownBlock key={i} text={seg.content} />);

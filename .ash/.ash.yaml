@@ -14,6 +14,9 @@ global_settings:
     - path: "**/*_output.yaml"
       reason: "Gitignored generated SAM/CloudFormation package output, duplicating findings already reported against the source template."
   suppressions:
+    - path: examples/mcp/exa_web_search.json
+      rule_id: SECRET-SECRET-KEYWORD
+      reason: Example MCP server import; flags the api_key_header_name ("x-api-key") and an <exa-api-key> placeholder, not a real secret.
     - path: DEPLOYMENT.md
       rule_id: SECRET-BASIC-AUTH-CREDENTIALS
       reason: Example connection string in documentation (user:pass placeholder), not a real credential.

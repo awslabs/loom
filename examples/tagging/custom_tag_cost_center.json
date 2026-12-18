@@ -1,0 +1,5 @@
+{
+  "key": "loom:cost.center",
+  "default_value": "1000",
+  "show_on_card": true
+}

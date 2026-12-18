@@ -1,0 +1,14 @@
+{
+  "name": "utilities-obo-entraid",
+  "description": "Utilities MCP server (direct runtime, supports elicitation, supports obo via Entra ID)",
+  "endpoint_url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A111122223333%3Aruntime%2F%3Cutilities-entraid-mcp-runtime-id%3E/invocations?qualifier=DEFAULT",
+  "transport_type": "streamable_http",
+  "auth_type": "oauth2",
+  "oauth2_well_known_url": "https://login.microsoftonline.com/<entra-tenant-id>/v2.0/.well-known/openid-configuration",
+  "oauth2_client_id": "<entra-loom-client-id>",
+  "oauth2_client_secret": "<entra-loom-client-secret>",
+  "oauth2_scopes": "api://<entra-mcp-client-id>/mcp:invoke",
+  "delegation_mode": "obo",
+  "obo_grant_type": "JWT_AUTHORIZATION_GRANT",
+  "supports_elicitation": true
+}

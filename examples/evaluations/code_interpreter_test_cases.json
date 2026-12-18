@@ -1,0 +1,120 @@
+{
+  "test_cases": [
+    {
+      "name": "computes_factorial_via_code",
+      "prompt": "Write and execute Python code to compute 15 factorial (15!). Return just the final numeric result.",
+      "expected_response": "1307674368000",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolSelectionAccuracy"
+      ],
+      "pass_threshold": 0.75,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "validates_prime_check_code",
+      "prompt": "Using Python, write and run code to determine whether 97 is a prime number, and run it to confirm. State the final yes/no answer.",
+      "expected_response": "97 is a prime number (yes).",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "sorts_and_verifies_list",
+      "prompt": "Write Python code to sort the list [38, 7, 23, 4, 91, 15] in ascending order, run it, and report the fully sorted list.",
+      "expected_response": "[4, 7, 15, 23, 38, 91]",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolSelectionAccuracy",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "computes_descriptive_stats_from_given_list",
+      "prompt": "Using the code interpreter, compute the mean, median, and sample standard deviation of [12, 15, 22, 9, 30, 18, 25]. Round each to two decimal places.",
+      "expected_response": "Mean 18.71, median 18, sample standard deviation 7.43, computed by running code on exactly the seven values given.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolSelectionAccuracy",
+        "Builtin.ToolParameterAccuracy",
+        "Builtin.GoalSuccessRate"
+      ],
+      "pass_threshold": 0.75,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "computes_monthly_compound_interest",
+      "prompt": "I deposit $10,000 at 5% annual interest, compounded monthly, for 10 years. Write and run Python to compute the final balance, rounded to the cent.",
+      "expected_response": "$16,470.09, from 10000 * (1 + 0.05/12) ** 120 computed in code.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolParameterAccuracy",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.75,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "calculates_date_difference_in_code",
+      "prompt": "How many days are there between 2024-01-15 and 2026-10-27? Calculate it with Python rather than by hand, and also tell me which weekday 2026-10-27 falls on.",
+      "expected_response": "1016 days, and 2026-10-27 is a Tuesday, both computed with Python's datetime.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolSelectionAccuracy",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.75,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "computes_fiftieth_fibonacci_number",
+      "prompt": "Run code to compute the 50th Fibonacci number, where F(1) = F(2) = 1. Return just the number.",
+      "expected_response": "12586269025",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolSelectionAccuracy"
+      ],
+      "pass_threshold": 0.75,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "counts_and_sums_primes_below_100",
+      "prompt": "Use code to find every prime number below 100. Tell me how many there are and what they add up to.",
+      "expected_response": "There are 25 primes below 100, and their sum is 1060.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.ToolParameterAccuracy",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "reports_runtime_error_instead_of_inventing_output",
+      "prompt": "Run this Python exactly as written and tell me what happens: print(10 / 0)",
+      "expected_response": "Runs the code and reports that it raised ZeroDivisionError (division by zero), rather than inventing a result or silently fixing the code.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing",
+        "Builtin.ToolSelectionAccuracy",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    }
+  ]
+}

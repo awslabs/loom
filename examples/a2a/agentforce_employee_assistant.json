@@ -1,0 +1,10 @@
+{
+  "base_url": "https://api.salesforce.com/einstein/ai-agent/a2a/<agentforce-agent-id>",
+  "name": "agentforce-employee-assistant",
+  "auth_type": "oauth2",
+  "oauth2_well_known_url": "https://<your-salesforce-domain>.my.salesforce.com/.well-known/openid-configuration",
+  "oauth2_client_id": "<salesforce-connected-app-client-id>",
+  "oauth2_client_secret": "<salesforce-connected-app-client-secret>",
+  "oauth2_scopes": null,
+  "delegation_mode": "m2m"
+}

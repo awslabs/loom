@@ -1,0 +1,13 @@
+{
+  "name": "utilities-runtime",
+  "description": "Utilities MCP server (direct runtime, supports elicitation)",
+  "endpoint_url": "https://bedrock-agentcore.us-east-1.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3Aus-east-1%3A111122223333%3Aruntime%2F%3Cutilities-mcp-runtime-id%3E/invocations?qualifier=DEFAULT",
+  "transport_type": "streamable_http",
+  "auth_type": "oauth2",
+  "oauth2_well_known_url": "https://cognito-idp.us-east-1.amazonaws.com/<mcp-user-pool-id>/.well-known/openid-configuration",
+  "oauth2_client_id": "<mcp-m2m-client-id>",
+  "oauth2_client_secret": "<mcp-m2m-client-secret>",
+  "oauth2_scopes": "utilities/invoke utilities/delete_user_data:read utilities/delete_user_data:write utilities/hello_world:read utilities/hello_world:write utilities/fetch_webpage:read utilities/fetch_webpage:write utilities/geocode_location:read utilities/geocode_location:write utilities/reverse_geocode:read utilities/reverse_geocode:write utilities/get_weather:read utilities/get_weather:write utilities/get_exchange_rate:read utilities/get_exchange_rate:write utilities/get_ip_info:read utilities/get_ip_info:write utilities/web_search:read utilities/web_search:write utilities/get_current_time:read utilities/get_current_time:write utilities/calculate_math:read utilities/calculate_math:write utilities/get_public_holidays:read utilities/get_public_holidays:write",
+  "delegation_mode": "m2m",
+  "supports_elicitation": true
+}

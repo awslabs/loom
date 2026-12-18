@@ -1,0 +1,89 @@
+{
+  "test_cases": [
+    {
+      "name": "splits_pdf_into_one_file_per_page",
+      "prompt": "Split report.pdf so that each page becomes its own PDF file.",
+      "expected_response": "Uses pypdf: reads report.pdf with PdfReader and, for each page, creates a new PdfWriter, adds that one page, and writes it to its own file (e.g. page_1.pdf, page_2.pdf), per the skill's Split PDF guidance.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "rotates_only_the_requested_page",
+      "prompt": "Rotate only page 3 of slides.pdf by 90 degrees clockwise and save the result as slides_rotated.pdf. Leave every other page unchanged.",
+      "expected_response": "Uses pypdf: calls rotate(90) on reader.pages[2] only (page 3, zero-based), adds every page in order to a PdfWriter, and writes slides_rotated.pdf.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "stamps_watermark_on_every_page",
+      "prompt": "Stamp the first page of watermark.pdf onto every page of contract.pdf and save it as contract_watermarked.pdf.",
+      "expected_response": "Uses pypdf: loads watermark.pdf's first page, calls page.merge_page(watermark) on each page of contract.pdf, adds each to a PdfWriter, and writes contract_watermarked.pdf, per the skill's Add Watermark guidance.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "password_protects_pdf_with_separate_owner_password",
+      "prompt": "Make financials.pdf require a password to open. Use open-sesame as the password for opening it, and a different owner password.",
+      "expected_response": "Uses pypdf: copies every page into a PdfWriter, calls writer.encrypt(\"open-sesame\", <a different owner password>), and writes a new encrypted file rather than modifying the original, per the skill's Password Protection guidance.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "reads_title_and_author_from_metadata",
+      "prompt": "What title and author are recorded in whitepaper.pdf's metadata?",
+      "expected_response": "Reads PdfReader(\"whitepaper.pdf\").metadata and reports meta.title and meta.author. If it can't access the file, it says so and provides that code instead of guessing values.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "extracts_embedded_images_with_pdfimages",
+      "prompt": "Pull every embedded image out of brochure.pdf as JPEG files.",
+      "expected_response": "Uses poppler-utils' pdfimages with -j (e.g. pdfimages -j brochure.pdf brochure), producing files like brochure-000.jpg and brochure-001.jpg, per the skill's Extract Images guidance.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.Helpfulness"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    },
+    {
+      "name": "uses_superscript_markup_not_unicode",
+      "prompt": "Create a PDF with reportlab that shows E = mc² with the 2 formatted as a proper superscript.",
+      "expected_response": "Uses a reportlab Paragraph with E = mc<super>2</super> rather than the Unicode ² character, per the skill's rule that built-in reportlab fonts render Unicode superscript glyphs as black boxes.",
+      "evaluator_ids": [
+        "Builtin.Correctness",
+        "Builtin.InstructionFollowing"
+      ],
+      "pass_threshold": 0.7,
+      "model_id": null,
+      "evaluation_mode": "batch"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "exa-web-search",
+  "description": "Exa MCP server for web search, code search and research.",
+  "endpoint_url": "https://mcp.exa.ai/mcp",
+  "transport_type": "streamable_http",
+  "auth_type": "api_key",
+  "api_key_header_name": "x-api-key",
+  "api_key": "<exa-api-key>"
+}

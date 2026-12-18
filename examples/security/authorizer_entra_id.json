@@ -1,0 +1,14 @@
+{
+  "name": "loom-authorizer-entraid",
+  "authorizer_type": "entra_id",
+  "discovery_url": "https://login.microsoftonline.com/<entra-tenant-id>/.well-known/openid-configuration",
+  "allowed_audience": [
+    "api://<entra-loom-client-id>"
+  ],
+  "allowed_clients": [
+    "api://<entra-loom-client-id>"
+  ],
+  "user_client_id": "api://<entra-loom-client-id>",
+  "user_redirect_uri": "http://localhost:5173/oauth/link-callback",
+  "tags": "demo"
+}

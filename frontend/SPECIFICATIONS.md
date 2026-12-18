@@ -813,7 +813,7 @@ The invoke panel's credential dropdown includes a "Manual token" sentinel value.
   - **InvocationTable:** the Tokens cell adds a cache line when there are cache tokens, plus the token source.
   - **SessionDetailPage:** session totals use the full breakdown and add "Model calls". Each turn shows its breakdown.
   - **CostDashboardPage:** the Model tokens cell adds the cache read and write totals (`total_cache_read_input_tokens`, `total_cache_write_input_tokens`, also on `AgentResponse.cost_summary`).
-- **Prompt caching toggle (issue #94):** the registration form's Tools step shows a "Prompt caching" toggle with a 5-minute or 1-hour TTL. It appears only for custom agents on the `bedrock` provider and sends `prompt_cache: {enabled, ttl}`. The same block goes into the manifest, and an edit or import prefills it.
+- **Prompt caching toggle (issue #94):** the registration form's Tools step shows a "Prompt caching" toggle with a 5-minute or 1-hour TTL. It appears only for custom agents on the `bedrock` provider and sends `prompt_cache: {enabled, ttl}`. For managed agents on `bedrock` the same spot shows a read-only "automatic" note instead, since the AgentCore harness caches by itself, and the review step shows `cache auto`. The same block goes into the manifest, and an edit or import prefills it.
 - **Run limits (issue #97):** the Tools step has a "Run limits" section for both agent types: max iterations, timeout (seconds) and max output tokens.
   - Blank inputs show the default from `GET /api/agents/defaults` (`run_limits`) as the placeholder and aren't sent.
   - Filled values go out as `run_limits`. `lib/runLimits.ts` validates them against the backend's bounds, and an invalid value blocks the step.

@@ -779,6 +779,8 @@ class TestInvocationsRouter(unittest.TestCase):
         from app.models.usage_limit import UsageLimit
         import json
 
+        # Limits only apply to agents that report their usage.
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
         limit = UsageLimit(
             name="Local Dev Block",
             scope=json.dumps({"type": "user", "username": "local-dev"}),
@@ -803,7 +805,7 @@ class TestInvocationsRouter(unittest.TestCase):
             session_id="pre-exhaust-session", invocation_id="prior",
             status="complete", prompt_text="t",
             model_id="anthropic.claude-sonnet-4-6",
-            input_tokens=100, output_tokens=0,
+            input_tokens=100, output_tokens=0, usage_source="agent_reported",
             created_at=datetime.utcnow(),
         )
         self.session.add(prior_inv)

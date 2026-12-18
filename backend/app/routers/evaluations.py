@@ -47,7 +47,7 @@ from app.services.otel import fetch_otel_events, parse_otel_trace_detail
 from app.services.redaction import caller_error_detail, public_aws_error
 from app.services.secrets import get_secret
 from app.services.token_usage import UsageCollector, UsageResult, apply_usage, find_model_pricing, price_usage
-from app.services.usage_limits import check_usage_limits, resolve_effective_model_id
+from app.services.usage_limits import check_agent_usage_limits
 from app.services.model_catalog import get_model_family
 
 logger = logging.getLogger(__name__)
@@ -807,15 +807,9 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             allowed_work = []
             for item in work:
                 if item.prompt is not None:
-                    eff_m = resolve_effective_model_id(agent, item.model_id)
-                    decision = check_usage_limits(db, user.username, user.groups or [], eff_m)
+                    decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], item.model_id)
                     if decision.enforcement == "block":
-                        _fail_run(
-                            db,
-                            rows[item.run_id],
-                            f"Usage limit '{decision.limit_name}' exceeded "
-                            f"({decision.current_usage}/{decision.threshold} {decision.measure})",
-                        )
+                        _fail_run(db, rows[item.run_id], decision.block_message())
                         continue
                     rows[item.run_id].status = "INVOKING"
                     allowed_work.append(item)
@@ -823,7 +817,7 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
                     allowed_work.append(item)
             work = allowed_work
             db.commit()
-            invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, resolve_effective_model_id(agent, i.model_id),
+            invoked = {i.run_id: pool.submit(_invoke_text, arn, region, i.session_id, i.prompt, i.model_id,
                                              access_token, allowed_models)
                        for i in work if i.prompt is not None}
             rows = _existing_runs(db, work)
@@ -963,20 +957,14 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
         if prompt is not None:
             if stopped():
                 return
-            eff_model_id = resolve_effective_model_id(agent, model_id)
-            decision = check_usage_limits(db, user.username, user.groups or [], eff_model_id)
+            decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], model_id)
             if decision.enforcement == "block":
-                _fail_run(
-                    db,
-                    run,
-                    f"Usage limit '{decision.limit_name}' exceeded "
-                    f"({decision.current_usage}/{decision.threshold} {decision.measure})",
-                )
+                _fail_run(db, run, decision.block_message())
                 return
 
             run.status = "INVOKING"
             db.commit()
-            response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, eff_model_id,
+            response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id,
                                                   access_token, agent.get_allowed_model_ids())
             if stopped():
                 return
@@ -985,7 +973,7 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
                 _fail_run(db, run, f"Failed to invoke agent: {error}")
                 return
             _record_invocation(db, agent.id, session_id, prompt, response, user.username,
-                               usage, eff_model_id, groups=user.groups)
+                               usage, model_id or agent.get_default_model_id(), groups=user.groups)
 
         if stopped():
             return

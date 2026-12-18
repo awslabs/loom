@@ -1213,9 +1213,10 @@ The Settings card's strings are under `settings.guardrails.*` in `i18n/locales/e
 ### 20.1 Usage Limits Administration (`UsageLimitsPanel.tsx`)
 A new tab in the Security Admin page (`SecurityAdminPage.tsx`), following the same structure as `ApprovalPolicyPanel.tsx`:
 
-- Table view listing each limit's scope ("Applies To"), target ("Model Scope"), current cached usage against threshold, enforcement action, and enabled state, using the existing `StatusPill` component for the enforcement and enabled columns.
+- Table view listing each limit's scope ("Applies To"), target ("Model Scope"), current usage (`current_usage`, computed live by the API) against threshold, enforcement action, and enabled state, using the existing `StatusPill` component for the enforcement and enabled columns.
 - Inline create/edit form, matching the existing panel's layout: two-step scope selector (type + value), two-step target selector (type + value, value field conditional on target type), and selects for measure/window/enforcement (warn, block).
-- Custom Agent token estimation note displayed in panel help text.
+- The name is read-only when editing (a limit can't be renamed; delete it and create a new one). The threshold must be greater than 0 and at most 10^12, checked before saving, same as the API.
+- Help text says limits apply only to agents that report their token usage, and that token limits count cached tokens.
 - No user/group autocomplete picker exists elsewhere in the app for this kind of field, so scope/target values are plain text inputs, consistent with the rest of the admin UI rather than introducing a new input pattern.
 
 ### 20.2 API Client (`api/usage_limits.ts`)
@@ -1224,11 +1225,16 @@ Standard CRUD wrapper over `apiFetch`, matching `api/approvals.ts`'s structure: 
 ### 20.3 Types
 `UsageLimit` added to `api/types.ts`, with `scope`/`target` typed as discriminated unions rather than loose `Record<string, unknown>`, so the panel component gets exhaustiveness checking on scope/target type branches.
 
-### 20.4 Usage Warnings UI Display
+### 20.4 Agents Without Usage Tracking
+
+`AgentResponse.usage_tracked` is false for agents that don't report their own token usage (registered agents; see backend §17.3). The catalog marks them with `UsageNotTrackedPill` ("Usage not tracked", with a tooltip explaining that usage limits don't apply) on the agent card and in the table view's type column.
+
+### 20.5 Usage Warnings UI Display
 
 The backend emits `usage_warnings` on the `session_start` SSE/WebSocket event when a `warn`-tier limit is exceeded (see backend §17.2). Both the Chat UI (`ChatPage.tsx`) and the test playground (`InvokePanel.tsx`) read this field:
 - **ChatPage:** Renders an amber alert banner at the top of the conversation view displaying all active warning messages with a dismiss action, and additionally surfaces a notification toast via `toast.warning()`.
 - **InvokePanel:** Renders a warning alert card above the prompt composer displaying the exceeded usage limit details.
+- Over WebSocket the backend sends one `session_start` frame carrying `usage_warnings`, so the warnings aren't overwritten by a second frame.
 
 ---
 

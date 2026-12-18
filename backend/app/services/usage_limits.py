@@ -1,27 +1,44 @@
 """Usage-limit evaluation: matching, aggregation, and precedence decisions.
 
-Called from the invoke endpoint as a pre-flight check, before a new
+Called from the invoke endpoints as a pre-flight check, before a new
 Invocation row is created. Enforcement is necessarily based on *already
 completed* usage in the current window, since a request's own token/cost
 usage isn't known until after it finishes — there's no way to meter or
 cut off a request mid-stream.
+
+Usage is summed live from the invocations table on every check: Loom writes
+each invocation's measured tokens and cost when it finishes, so there is no
+cache to keep fresh and no background job.
+
+Only measured usage counts. An invocation whose tokens Loom had to estimate
+(the agent didn't report usage) is left out of every sum, and agents that
+don't report usage aren't checked at all (see ``Agent.usage_tracked``): an
+estimate misses the system prompt, tools and tool loop, so a limit built on
+it would mislead.
 """
 import json
 import logging
+import math
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.agent import Agent
 from app.models.invocation import Invocation
 from app.models.session import InvocationSession
 from app.models.usage_limit import UsageLimit
 from app.services.model_catalog import get_model_family, _normalize_model_id
+from app.services.token_usage import USAGE_SOURCE_ESTIMATED
 
 logger = logging.getLogger(__name__)
 
 _ENFORCEMENT_RANK = {"warn": 0, "block": 1}
+
+# Upper bound for a threshold: far above any real token or dollar cap, low
+# enough to reject a typo or an overflow.
+MAX_THRESHOLD = 1_000_000_000_000
 
 
 @dataclass
@@ -33,20 +50,17 @@ class UsageDecision:
     measure: str | None = None
     warnings: list[str] = field(default_factory=list)
 
+    def block_message(self) -> str:
+        return (f"Usage limit '{self.limit_name}' exceeded "
+                f"({self.current_usage}/{self.threshold} {self.measure})")
 
-def resolve_effective_model_id(agent, runtime_model_id: str | None = None) -> str | None:
-    """Resolve the effective model ID for an invocation: runtime override if provided,
-    otherwise the default model configured on the agent (from AGENT_CONFIG_JSON).
-    """
-    if runtime_model_id:
-        return runtime_model_id
-    config_map = {e.key: e.value for e in getattr(agent, "config_entries", [])}
-    config_json_str = config_map.get("AGENT_CONFIG_JSON", "")
-    if config_json_str:
-        try:
-            return json.loads(config_json_str).get("model_id")
-        except (json.JSONDecodeError, TypeError):
-            pass
+
+def threshold_error(threshold: float) -> str | None:
+    """Why ``threshold`` isn't a usable limit, or None if it is."""
+    if not math.isfinite(threshold) or threshold <= 0:
+        return "threshold must be a number greater than 0"
+    if threshold > MAX_THRESHOLD:
+        return f"threshold must be at most {MAX_THRESHOLD:,}"
     return None
 
 
@@ -111,31 +125,47 @@ def _matching_limits(db: Session, username: str, groups: list[str], model_id: st
     ]
 
 
-def _current_usage(db: Session, limit: UsageLimit, window_start: datetime) -> float:
-    """Sum of `limit.measure` across invocations matching this limit's
-    scope and target, since `window_start`.
+def _group_pattern(group: str) -> str:
+    """A LIKE pattern matching ``group`` as one element of a session's groups.
+
+    Sessions store their groups with ``json.dumps``, so the group is matched
+    in that same encoding, quotes included: non-ASCII names come out as
+    ``\\uXXXX`` and a quote inside a name is escaped, so the pattern can't
+    match part of another group's name. Then LIKE's own wildcards and
+    escape character are escaped so they match literally.
+    """
+    encoded = json.dumps(group)
+    escaped = encoded.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def current_usage(db: Session, limit: UsageLimit, now: datetime | None = None) -> float:
+    """Sum of `limit.measure` across measured invocations matching this
+    limit's scope and target, in the current window.
 
     Computed directly in SQL with func.sum() rather than loading all matching
     rows into Python memory.
 
+    "tokens" counts every token the model processed: uncached input, output,
+    and cache reads and writes (``input_tokens`` excludes cached input).
     "budget" sums estimated_cost + compute_cost + memory_estimated_cost —
     the three cost components actually charged. idle_* costs are
     deliberately excluded: per their own column comments on Invocation,
     they're an unmeasurable upper bound, not a real charge.
     """
+    window_start = _window_start(limit.window, now or datetime.utcnow())
     scope = limit.get_scope()
     query = (
         db.query(Invocation)
         .join(InvocationSession, Invocation.session_id == InvocationSession.session_id)
         .filter(Invocation.created_at >= window_start)
+        .filter(Invocation.usage_source.isnot(None))
+        .filter(Invocation.usage_source != USAGE_SOURCE_ESTIMATED)
     )
     if scope.get("type") == "user":
         query = query.filter(InvocationSession.user_id == scope.get("username"))
     elif scope.get("type") == "group":
-        raw_group = scope.get("group", "")
-        # Escape \, %, _ so they match literally in LIKE pattern
-        escaped_group = raw_group.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        query = query.filter(InvocationSession.groups.like(f'%"{escaped_group}"%', escape="\\"))
+        query = query.filter(InvocationSession.groups.like(_group_pattern(scope.get("group", "")), escape="\\"))
     else:
         return 0.0
 
@@ -152,6 +182,8 @@ def _current_usage(db: Session, limit: UsageLimit, window_start: datetime) -> fl
         metric = (
             func.coalesce(Invocation.input_tokens, 0)
             + func.coalesce(Invocation.output_tokens, 0)
+            + func.coalesce(Invocation.cache_read_input_tokens, 0)
+            + func.coalesce(Invocation.cache_write_input_tokens, 0)
         )
     else:
         metric = (
@@ -177,19 +209,7 @@ def check_usage_limits(db: Session, username: str, groups: list[str], model_id: 
     decision = UsageDecision()
 
     for limit in _matching_limits(db, username, groups, model_id):
-        window_start = _window_start(limit.window, now)
-        # For 'block' limits, bypass the cache and compute live from SQL to
-        # prevent parallel bursts from bypassing a hard limit during the
-        # 60-second cache window. For 'warn' limits, cache-first is used when
-        # fresh (refreshed at or after this window started), falling back to
-        # live computation when stale or missing.
-        if limit.enforcement != "block" and limit.cached_usage is not None \
-                and limit.cached_usage_updated_at \
-                and limit.cached_usage_updated_at >= window_start:
-            usage = limit.cached_usage
-        else:
-            usage = _current_usage(db, limit, window_start)
-
+        usage = current_usage(db, limit, now)
         if usage < limit.threshold:
             continue
 
@@ -208,3 +228,13 @@ def check_usage_limits(db: Session, username: str, groups: list[str], model_id: 
             decision.measure = limit.measure
 
     return decision
+
+
+def check_agent_usage_limits(db: Session, agent: Agent, username: str, groups: list[str],
+                             runtime_model_id: str | None) -> UsageDecision:
+    """The pre-flight check for invoking ``agent``: no decision at all when
+    the agent doesn't report its usage, since limits don't apply to it."""
+    if not agent.usage_tracked:
+        return UsageDecision()
+    model_id = runtime_model_id or agent.get_default_model_id()
+    return check_usage_limits(db, username, groups, model_id)

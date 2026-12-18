@@ -130,6 +130,19 @@ class Agent(Base):
         except json.JSONDecodeError:
             return []
 
+    @property
+    def usage_tracked(self) -> bool:
+        """Whether this agent reports its own token usage (issue #94).
+
+        Managed agents report it in the harness stream, and agents Loom
+        deploys from its Strands and ADK templates report it themselves.
+        A registered agent runs code Loom didn't build, so its usage is only
+        estimated, and usage limits don't apply to it.
+        """
+        if self.source == "harness":
+            return True
+        return self.source == "deploy" and self.agent_framework in ("strands", "adk")
+
     def get_default_model_id(self) -> str | None:
         """The model_id in the agent's AGENT_CONFIG_JSON config entry, if any."""
         for entry in self.config_entries or []:
@@ -234,4 +247,5 @@ class Agent(Base):
             "code_interpreter_id": self.code_interpreter_id,
             "vpc_config_id": self.vpc_config_id,
             "status_reason": self.status_reason,
+            "usage_tracked": self.usage_tracked,
         }

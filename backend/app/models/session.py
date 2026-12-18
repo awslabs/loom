@@ -1,10 +1,8 @@
 """InvocationSession ORM model for storing session containers."""
-import json
 from datetime import datetime
 from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text
 from sqlalchemy.orm import relationship
 from app.db import Base
-
 
 
 class InvocationSession(Base):

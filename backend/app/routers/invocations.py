@@ -13,8 +13,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from app.services.usage_limits import check_usage_limits, resolve_effective_model_id
-from app.services.model_catalog import get_model_family
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +72,8 @@ from app.services.token_usage import (
     usage_event_fields,
 )
 from app.services.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
+from app.services.usage_limits import check_agent_usage_limits
+from app.services.model_catalog import get_model_family
 from app.routers.agents import derive_log_group
 
 
@@ -708,6 +708,7 @@ async def invoke_agent_stream(
         logger.info("Runtime model override: %s (default: %s)", runtime_model_id, agent_model_id)
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     runtime_id = agent.runtime_id
     qualifier = session.qualifier
@@ -731,7 +732,6 @@ async def invoke_agent_stream(
         session_start_data["token_source"] = token_source
     if usage_warnings:
         session_start_data["usage_warnings"] = usage_warnings
-        
     if access_token:
         session_start_data["has_token"] = True
         token_summary = _extract_token_summary(access_token, "user", token_source)
@@ -1241,6 +1241,7 @@ async def invoke_harness_agent_stream(
     if runtime_model_id:
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     # Guardrails (issue #17): an InvokeHarness `model` override replaces the
     # harness's whole model config for this call, so whenever Loom sends one
@@ -1687,26 +1688,22 @@ async def invoke_agent_endpoint(
             )
         runtime_model_id = request_body.model_id
 
-# Validate per-invocation guardrail selection against the agent's
+    # Validate per-invocation guardrail selection against the agent's
     # allowlist (fast-fail; the agent runtime re-validates for custom agents).
     guardrail_override = _validate_guardrail_selection(
         agent, request_body.guardrail_id, request_body.guardrail_version,
     )
     run_limits, run_limits_clamped, run_allowed_tools = _resolve_run_settings(agent, request_body)
 
-    # Resolve the model actually used: the runtime override if given, else the
-    # agent's configured default. Needed before the usage-limit check below.
-    effective_model_id = resolve_effective_model_id(agent, runtime_model_id)
-
     # Pre-flight usage-limit check. Runs before creating or reusing a session,
     # so a blocked request leaves no empty/orphaned session row behind.
-    decision = check_usage_limits(db, user.username, user.groups or [], effective_model_id)
+    decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], runtime_model_id)
     if decision.enforcement == "block":
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Usage limit '{decision.limit_name}' exceeded "
-                   f"({decision.current_usage}/{decision.threshold} {decision.measure})",
+            detail=decision.block_message(),
         )
+
     # Record client invoke time before session creation
     client_invoke_time = time.time()
 
@@ -1754,8 +1751,6 @@ async def invoke_agent_endpoint(
         invocation_id=str(uuid.uuid4()),
         status="pending",
         prompt_text=request_body.prompt,
-        model_id=effective_model_id,
-        model_family=get_model_family(effective_model_id) if effective_model_id else None,
         created_at=datetime.utcnow(),
     )
     db.add(invocation)
@@ -2193,22 +2188,17 @@ async def invoke_agent_websocket(
             # resolution chain (manual token / credential ID / linked user).
             access_token = data.get("bearer_token")
 
-            # Pre-flight usage-limit check for WebSocket invoke
-            ws_effective_model_id = resolve_effective_model_id(agent, data.get("model_id"))
-            ws_decision = check_usage_limits(db, user.username, user.groups or [], ws_effective_model_id)
+            # Pre-flight usage-limit check, as on the HTTP route.
+            ws_decision = check_agent_usage_limits(
+                db, agent, user.username, user.groups or [], data.get("model_id") or None,
+            )
             if ws_decision.enforcement == "block":
-                await websocket.send_json({
-                    "type": "error",
-                    "content": f"Usage limit '{ws_decision.limit_name}' exceeded "
-                               f"({ws_decision.current_usage}/{ws_decision.threshold} {ws_decision.measure})",
-                })
+                # Close rather than wait for another prompt: the limit won't
+                # clear by resending.
+                await websocket.send_json({"type": "error", "content": ws_decision.block_message()})
                 await websocket.close(code=1008)
                 return
 
-            session_start_msg = {"type": "session_start", "session_id": session_id}
-            if ws_decision.warnings:
-                session_start_msg["usage_warnings"] = ws_decision.warnings
-            await websocket.send_json(session_start_msg)
             try:
                 ws_guardrail = _validate_guardrail_selection(
                     agent, data.get("guardrail_id"), data.get("guardrail_version"),
@@ -2229,7 +2219,10 @@ async def invoke_agent_websocket(
                 data = await websocket.receive_json()
                 continue
 
-            await websocket.send_json({"type": "session_start", "session_id": session_id})
+            session_start_msg: dict[str, Any] = {"type": "session_start", "session_id": session_id}
+            if ws_decision.warnings:
+                session_start_msg["usage_warnings"] = ws_decision.warnings
+            await websocket.send_json(session_start_msg)
 
             gen = invoke_agent_ws(
                 arn=agent.arn,

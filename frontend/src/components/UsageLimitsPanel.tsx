@@ -60,6 +60,13 @@ const ENFORCEMENT_VARIANT: Record<UsageLimit["enforcement"], "destructive" | "ne
   warn: "neutral",
 };
 
+/** Why the threshold can't be saved, or null if it can (mirrors the API's check). */
+function thresholdError(threshold: number): string | null {
+  if (!Number.isFinite(threshold) || threshold <= 0) return "Threshold must be greater than 0";
+  if (threshold > 1_000_000_000_000) return "Threshold must be at most 1,000,000,000,000";
+  return null;
+}
+
 function scopeLabel(scope: UsageLimit["scope"]): string {
   return scope.type === "user" ? scope.username : scope.group;
 }
@@ -117,8 +124,10 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
     enabled: form.enabled,
   });
 
+  const formInvalid = !form.name.trim() || !form.scope_value.trim() || thresholdError(form.threshold) !== null;
+
   const handleCreate = async () => {
-    if (!form.name.trim() || !form.scope_value.trim()) return;
+    if (formInvalid) return;
     setSubmitting(true);
     try {
       await createUsageLimit(buildPayload());
@@ -134,7 +143,7 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
   };
 
   const handleUpdate = async () => {
-    if (editingId === null || !form.name.trim() || !form.scope_value.trim()) return;
+    if (editingId === null || formInvalid) return;
     setSubmitting(true);
     try {
       await updateUsageLimit(editingId, buildPayload());
@@ -205,7 +214,9 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
         <div>
           <h3 className="text-sm font-medium">Usage limits</h3>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Configure token and spend caps per user or group. Note: for Custom Agents, token counts are estimated from prompt and final response.
+            Configure token and spend caps per user or group. Limits apply only to agents that report their
+            token usage (managed agents and agents Loom deploys); the catalog marks the others "Usage not tracked".
+            Token limits count cached tokens too.
           </p>
         </div>
         {!readOnly && !isFormOpen && (
@@ -240,15 +251,22 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
                 placeholder="e.g. Marketing Team Daily Cap"
+                disabled={editingId !== null}
+                title={editingId !== null ? "A limit can't be renamed. Delete it and create a new one." : undefined}
               />
             </div>
             <div className="space-y-1">
               <Label className="text-xs">Threshold</Label>
               <Input
                 type="number"
+                min={0}
                 value={form.threshold}
                 onChange={(e) => setForm({ ...form, threshold: Number(e.target.value) })}
+                aria-invalid={thresholdError(form.threshold) !== null}
               />
+              {thresholdError(form.threshold) && (
+                <p className="text-[11px] text-destructive">{thresholdError(form.threshold)}</p>
+              )}
             </div>
 
             <div className="space-y-1">
@@ -366,7 +384,7 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
             <Button
               size="sm"
               onClick={showCreate ? handleCreate : handleUpdate}
-              disabled={!form.name.trim() || !form.scope_value.trim() || submitting}
+              disabled={formInvalid || submitting}
             >
               {submitting ? "Saving..." : showCreate ? "Create" : "Save"}
             </Button>
@@ -403,7 +421,7 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
                   </TableCell>
                   <TableCell className="text-[12px] text-muted-foreground">{targetLabel(limit.target)}</TableCell>
                   <TableCell className="font-mono text-[11.5px] tabular-nums">
-                    {limit.cached_usage !== null ? limit.cached_usage.toLocaleString() : "—"} / {limit.threshold.toLocaleString()} {limit.measure}
+                    {limit.current_usage.toLocaleString()} / {limit.threshold.toLocaleString()} {limit.measure}
                     <span className="text-muted-foreground"> · {limit.window}</span>
                   </TableCell>
                   <TableCell>

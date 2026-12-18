@@ -45,6 +45,8 @@ export interface AgentResponse {
   mcp_names: string[];
   a2a_names: string[];
   harness_id: string | null;
+  /** False when the agent doesn't report token usage, so usage limits skip it. */
+  usage_tracked?: boolean;
   registry_record_id: string | null;
   registry_status: string | null;
   code_interpreter_id?: string | null;
@@ -887,8 +889,8 @@ export interface UsageLimit {
   window: "daily" | "weekly" | "monthly" | "rolling";
   enforcement: "warn" | "block";
   enabled: boolean;
-  cached_usage: number | null;
-  cached_usage_updated_at: string | null;
+  /** Measured usage in the current window, computed when the limit is read. */
+  current_usage: number;
   created_at: string | null;
   updated_at: string | null;
 }

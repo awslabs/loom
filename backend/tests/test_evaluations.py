@@ -1975,6 +1975,8 @@ class TestExecuteRun(unittest.TestCase):
         from app.models.usage_limit import UsageLimit
         from app.models.session import InvocationSession
         from app.models.invocation import Invocation
+        # Limits only apply to agents that report their usage.
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
         limit = UsageLimit(
             name="Eval Block Limit",
             scope=json.dumps({"type": "user", "username": ADMIN.username}),
@@ -1996,6 +1998,7 @@ class TestExecuteRun(unittest.TestCase):
             session_id="s_eval_limit",
             input_tokens=25,
             output_tokens=25,
+            usage_source="agent_reported",
             status="complete",
         )
         self.session.add(session)

@@ -210,6 +210,8 @@ class TestInvokeWebsocketRequiresAuth(_WebsocketCase):
         from app.models.invocation import Invocation
 
         mock_auth.return_value = _user(["t-user", "g-users-demo"])
+        # Limits only apply to agents that report their usage.
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
         limit = UsageLimit(
             name="WS Block Limit",
             scope=json.dumps({"type": "user", "username": "u"}),
@@ -231,6 +233,7 @@ class TestInvokeWebsocketRequiresAuth(_WebsocketCase):
             session_id="s_ws_limit",
             input_tokens=25,
             output_tokens=25,
+            usage_source="agent_reported",
             status="complete",
         )
         self.db.add(session)

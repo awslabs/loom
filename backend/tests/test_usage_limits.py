@@ -212,5 +212,56 @@ class TestUsageLimitCRUD(unittest.TestCase):
         self.assertEqual(get_response.status_code, 404)
 
 
+    def _create(self, name: str, **overrides) -> dict:
+        payload = {"name": name, "scope": {"type": "user", "username": "hank"},
+                   "measure": "tokens", "threshold": 10, **overrides}
+        return self.client.post("/api/settings/usage-limits", json=payload).json()
+
+    def test_rename_is_rejected(self) -> None:
+        # A name can't change: delete the limit and create a new one.
+        limit = self._create("Keep Name")
+        self._create("Other Name")
+        for new_name in ("Other Name", "Fresh Name"):
+            response = self.client.put(f"/api/settings/usage-limits/{limit['id']}", json={"name": new_name})
+            self.assertEqual(response.status_code, 400, new_name)
+            self.assertIn("can't be renamed", response.json()["detail"])
+
+    def test_update_accepts_the_current_name(self) -> None:
+        # A full-object PUT sends the name back unchanged.
+        limit = self._create("Same Name")
+        response = self.client.put(f"/api/settings/usage-limits/{limit['id']}",
+                                   json={"name": "Same Name", "threshold": 20})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["threshold"], 20)
+
+    def test_invalid_thresholds_are_rejected(self) -> None:
+        for threshold in (0, -5, 10 ** 13):
+            response = self.client.post("/api/settings/usage-limits", json={
+                "name": f"Bad {threshold}", "scope": {"type": "user", "username": "hank"},
+                "measure": "tokens", "threshold": threshold,
+            })
+            self.assertEqual(response.status_code, 400, threshold)
+        limit = self._create("Good Threshold")
+        response = self.client.put(f"/api/settings/usage-limits/{limit['id']}", json={"threshold": -1})
+        self.assertEqual(response.status_code, 400)
+
+    def test_blank_name_and_scope_values_are_rejected(self) -> None:
+        response = self.client.post("/api/settings/usage-limits", json={
+            "name": "   ", "scope": {"type": "user", "username": "hank"}, "measure": "tokens", "threshold": 10,
+        })
+        self.assertEqual(response.status_code, 400)
+        response = self.client.post("/api/settings/usage-limits", json={
+            "name": "List Scope", "scope": {"type": "user", "username": ["hank"]}, "measure": "tokens", "threshold": 10,
+        })
+        self.assertEqual(response.status_code, 400)
+
+    def test_responses_include_current_usage(self) -> None:
+        limit = self._create("With Usage")
+        self.assertEqual(limit["current_usage"], 0.0)
+        self.assertNotIn("cached_usage", limit)
+        listed = self.client.get("/api/settings/usage-limits").json()
+        self.assertTrue(all("current_usage" in item for item in listed))
+
+
 if __name__ == "__main__":
     unittest.main()

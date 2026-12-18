@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AgentCard } from "@/components/AgentCard";
+import { UsageNotTrackedPill } from "@/components/UsageNotTrackedPill";
 import { MemoryCard } from "@/components/MemoryCard";
 import { SortableCardGrid, SortButton, loadSortDirection, toggleSortDirection, saveSortDirection, type SortDirection } from "@/components/SortableCardGrid";
 import { SortableTableHead, sortRows } from "@/components/SortableTableHead";
@@ -650,7 +651,10 @@ export function CatalogPage({
                             : "\u2014"}
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
-                          {agent.source === "harness" ? "MANAGED" : agent.source === "deploy" ? "CUSTOM" : agent.source ?? "\u2014"}
+                          <div className="flex items-center gap-1.5">
+                            <span>{agent.source === "harness" ? "MANAGED" : agent.source === "deploy" ? "CUSTOM" : agent.source ?? "\u2014"}</span>
+                            {agent.usage_tracked === false && <UsageNotTrackedPill />}
+                          </div>
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
                           {agent.network_mode ?? "\u2014"}

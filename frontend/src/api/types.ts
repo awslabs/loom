@@ -1252,6 +1252,55 @@ export interface AgentCostSummary {
   avg_cost_per_invocation: number;
 }
 
+/** Dimension a cost breakdown is grouped by (issue #21). */
+export type CostBreakdownDimension = "agent" | "user" | "idp_group" | "agent_group" | "day";
+
+/** Summed cost fields, shared by a breakdown row and its totals. */
+export interface CostBreakdownCosts {
+  total_invocations: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_input_tokens: number;
+  total_cache_write_input_tokens: number;
+  total_estimated_cost: number;
+  total_compute_cpu_cost: number;
+  total_compute_memory_cost: number;
+  total_idle_cpu_cost: number;
+  total_idle_memory_cost: number;
+  total_stm_cost: number;
+  total_ltm_cost: number;
+  model_cost: number;
+  runtime_cost: number;
+  memory_cost: number;
+  total_cost: number;
+  avg_cost_per_invocation: number;
+}
+
+export interface CostBreakdownRow extends CostBreakdownCosts {
+  /** Stable key: agent ID, username, group or date. "" is the Unattributed / Untagged row. */
+  key: string;
+  label: string;
+}
+
+export interface CostBreakdownFacets {
+  agents: { id: number; name: string }[];
+  users?: string[];
+  idp_groups?: string[];
+  agent_groups?: string[];
+}
+
+export interface CostBreakdownResponse {
+  dimension: CostBreakdownDimension;
+  days: number;
+  /** "all" (super-admin), "group" (the caller's groups) or "self" (own usage only). */
+  scope: "all" | "group" | "self";
+  /** True for IdP groups: a session counts in each of its user's groups. */
+  rows_overlap: boolean;
+  rows: CostBreakdownRow[];
+  totals: CostBreakdownCosts;
+  facets: CostBreakdownFacets;
+}
+
 export interface CostDashboardResponse {
   group: string | null;
   days: number;

@@ -1,5 +1,6 @@
 import { apiFetch } from "./client";
-import type { CostDashboardResponse, CostActualsResponse, ModelPricing } from "./types";
+import type { CostBreakdownResponse, CostDashboardResponse, CostActualsResponse, ModelPricing } from "./types";
+import { breakdownQuery, type BreakdownRequest } from "@/lib/costBreakdown";
 
 export async function fetchModelPricing(): Promise<ModelPricing[]> {
   return apiFetch<ModelPricing[]>("/api/agents/models/pricing");
@@ -23,4 +24,9 @@ export async function fetchCostActuals(
   return apiFetch<CostActualsResponse>(`/api/dashboard/costs/actuals?${params}`, {
     method: "POST",
   });
+}
+
+/** Cost by one dimension over combinable filters (issue #21). */
+export async function fetchCostBreakdown(request: BreakdownRequest): Promise<CostBreakdownResponse> {
+  return apiFetch<CostBreakdownResponse>(`/api/dashboard/costs/breakdown?${breakdownQuery(request)}`);
 }

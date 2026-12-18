@@ -125,7 +125,7 @@ def _matching_limits(db: Session, username: str, groups: list[str], model_id: st
     ]
 
 
-def _group_pattern(group: str) -> str:
+def group_like_pattern(group: str) -> str:
     """A LIKE pattern matching ``group`` as one element of a session's groups.
 
     Sessions store their groups with ``json.dumps``, so the group is matched
@@ -165,7 +165,7 @@ def current_usage(db: Session, limit: UsageLimit, now: datetime | None = None) -
     if scope.get("type") == "user":
         query = query.filter(InvocationSession.user_id == scope.get("username"))
     elif scope.get("type") == "group":
-        query = query.filter(InvocationSession.groups.like(_group_pattern(scope.get("group", "")), escape="\\"))
+        query = query.filter(InvocationSession.groups.like(group_like_pattern(scope.get("group", "")), escape="\\"))
     else:
         return 0.0
 

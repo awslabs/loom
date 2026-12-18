@@ -100,7 +100,7 @@ frontend/
 │   │   ├── MemoryManagementPage.tsx # Memory persona: memory resource management
 │   │   ├── TaggingPage.tsx         # Tagging persona: tag policy + tag profile CRUD
 │   │   ├── SettingsPage.tsx        # Settings persona: display preferences + cost estimation settings
-│   │   ├── CostDashboardPage.tsx  # Cost dashboard with time-range selector and per-agent breakdown
+│   │   ├── CostDashboardPage.tsx  # Cost dashboard with time-range selector, per-agent table and the cost breakdown
 │   │   ├── AdminDashboardPage.tsx # Admin-only dashboard: summary cards, charts, Sessions/Logins/Actions/Page Views tabs
 │   │   ├── SessionDetailPage.tsx  # Session metadata, invocations, tabbed Logs/Traces view
 │   │   └── InvocationDetailPage.tsx  # Invocation details, cost breakdown, Traces tab
@@ -835,6 +835,14 @@ The invoke panel's credential dropdown includes a "Manual token" sentinel value.
 **Purpose:** Platform usage analytics (login/action/page-view tracking, Sessions/Actions/Page Views tabs, labeled "User Activity") and, since issue #20, cost data ([see below](#costs-analytics-tab)) — rendered as two top-level tabs, "User Activity" and "Costs", within `AdminDashboardPage.tsx`. Sidebar label is "Analytics" (renamed from "Admin"/"Admin Dashboard" once the persona grew to cover both usage audit and cost data).
 
 **Sidebar visibility gate:** `admin:read || costs:read || costs:write` — any of the three grants entry to the Analytics persona. Within the page, the "User Activity" tab renders only when `canViewSessions` (`admin:read`) is true, and the "Costs" tab renders only when `canViewCosts` (`costs:read`) is true. When both are true, both tabs render inside a shadcn `Tabs` (default tab: User Activity); when only one is true, that content renders directly with no tab strip — so a caller with only `costs:read` sees just the Costs content, not an empty analytics shell, and vice versa. See [3. Application Shell](#3-application-shell) for the full scope-gate rationale.
+
+### Cost Breakdown (issue #21)
+
+- **`CostBreakdownCard`** sits below "Spend by agent" on `CostDashboardPage`. A segmented control picks the dimension (Agent, User, IdP group, Agent group, Day), and four `MultiSelect` filters (Agents, Users, IdP groups, Agent groups, choices from the response's `facets`) combine with the dashboard's time range. The table shows invokes, tokens (in, out, cached), model, runtime and memory cost, per-invoke and total, plus a Total row for the filtered set. "Unattributed", "Untagged" and "Other groups" rows are italic. For IdP groups a note explains that rows can add up to more than the total. "Export CSV" downloads the rows as shown (values that look like spreadsheet formulas are prefixed with `'`).
+- The dimension and filters persist to `localStorage` (`loom:costBreakdown`); the agent filter is stored as IDs, and choices no longer offered are pruned when a response arrives. The dashboard's `groupRestriction` (view-as) holds the breakdown to that agent group and hides the Agent groups filter.
+- The card loads after the dashboard data (which refreshes idle costs) and reloads whenever it does.
+- **`MyUsagePanel`**: on `ChatPage`, a chart icon in the user footer opens "My usage" in the side-panel slot "My Memory" uses (one at a time): estimated spend for 7, 30 or 90 days, by agent or by day, from the same endpoint (`scope: "self"`). In view-as mode it filters to the viewed user.
+- Helpers (query building, filter parsing and pruning, CSV, `formatCost`/`formatTokens`) live in `lib/costBreakdown.ts`, tested in `tests/costBreakdown.test.ts`.
 
 ### Costs (Analytics Tab)
 

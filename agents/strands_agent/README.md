@@ -23,6 +23,7 @@ strands_agent/
 │   │   ├── mcp_client.py   # MCP tool client vending
 │   │   ├── a2a_client.py   # A2A agent client vending
 │   │   ├── approval.py     # Human-in-the-loop approval hook
+│   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
 │   │   ├── code_interpreter.py  # AgentCore Code Interpreter tools
 │   │   └── memory.py       # AgentCore Memory hooks
 │   └── telemetry.py        # OTEL instrumentation setup

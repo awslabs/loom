@@ -58,6 +58,7 @@ from google.genai import types
 from src.agent import build_agent, build_model
 from src.config import AgentConfig, GuardrailConfig, load_config
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
+from src.integrations.tool_input_display import format_tool_input
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -183,7 +184,7 @@ def _extract_confirmation_request(content: Optional[types.Content]) -> Optional[
                 "reason": {
                     "reason": f"Authorize {tool_name}",
                     "tool_name": tool_name,
-                    "tool_input_summary": str(original.get("args", {}))[:500],
+                    **format_tool_input(original.get("args", {})),
                     "hint": tool_confirmation.get("hint", ""),
                 },
             }
@@ -199,6 +200,23 @@ def _find_pending_confirmation_call(session, interrupt_id: str):
             if fc.name == _REQUEST_CONFIRMATION_FUNCTION_CALL_NAME and fc.id == interrupt_id:
                 return fc
     return None
+
+
+async def _pending_input_too_large(session_id: str, actor_id: str, interrupt_id: str) -> bool:
+    """True when the paused call's input is over the review limit.
+
+    The approval request carried only part of that input, so the call is
+    denied on resume whatever the answer. A call that can't be found is left
+    to ADK, which rejects a response with no matching pending call.
+    """
+    session = await _session_service.get_session(app_name=_APP_NAME, user_id=actor_id, session_id=session_id)
+    if session is None:
+        return False
+    fc = _find_pending_confirmation_call(session, interrupt_id)
+    if fc is None:
+        return False
+    original = (fc.args or {}).get("originalFunctionCall") or {}
+    return bool(format_tool_input(original.get("args", {}))["tool_input_truncated"])
 
 
 def _resolve_model_for_invocation(
@@ -397,6 +415,10 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
         interrupt_id = resume.get("interruptId", "")
         response_value = resume.get("response", "n")
         logger.info("Resuming from interrupt session_id=%s id=%s response=%s", session_id, interrupt_id, response_value)
+        if await _pending_input_too_large(session_id, actor_id, interrupt_id):
+            # Nobody saw all of this input, so it doesn't run whatever the answer.
+            logger.info("Denying confirmation id=%s: input too large to review", interrupt_id)
+            response_value = "n"
 
         content = _build_confirmation_response_content(interrupt_id, response_value)
         async for event in _run_turn(session_id, actor_id, content, runtime_model_id, **guardrail_kwargs):

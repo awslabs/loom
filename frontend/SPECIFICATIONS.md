@@ -1021,7 +1021,7 @@ The `StreamSegment` union type includes these variants with typed data payloads.
 
 ### 15.2 Approval Dialog (`ApprovalDialog.tsx`)
 
-- `ApprovalRequestBubble`: Displays tool name, input summary, policy name, countdown timer, Approve/Reject buttons. Supports `resolved` prop for post-stream re-rendering.
+- `ApprovalRequestBubble`: Displays tool name, policy name, countdown timer, Approve/Reject buttons, and the whole tool input in a scrollable block (`ToolInput`) with its size. When `tool_input_truncated` is set, **Approve** is disabled and a notice from `truncationNotice()` (`lib/approvals.ts`) says why: the input is over the 32 KB review limit, or the agent predates size reporting and needs a redeploy. Supports `resolved` prop for post-stream re-rendering.
 - `notify_only` mode renders as an informational blue bubble without action buttons.
 - Buttons are disabled after interaction to prevent double-submission.
 

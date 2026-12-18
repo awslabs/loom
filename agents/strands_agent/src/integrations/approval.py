@@ -29,6 +29,8 @@ from typing import Any
 
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 
+from src.integrations.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
+
 logger = logging.getLogger(__name__)
 
 
@@ -145,21 +147,31 @@ class ApprovalHook(HookProvider):
             logger.info("Refused gated tool %s on a non-interactive channel", tool_name)
             return
 
-        tool_input = event.tool_use.get("input", {})
-        input_summary = str(tool_input)[:500] if tool_input else ""
+        # The approver sees the whole input (up to the review limit), since
+        # approving runs the whole input.
+        display = format_tool_input(event.tool_use.get("input", {}))
 
         approval = event.interrupt(
             approval_key,
             reason={
                 "reason": f"Authorize {tool_name}",
                 "tool_name": tool_name,
-                "tool_input_summary": input_summary,
+                **display,
                 "policy_name": policy.get("name", ""),
                 "policy_type": policy.get("policy_type", "loop_hook"),
                 "approval_mode": approval_mode,
                 "timeout_seconds": policy.get("timeout_seconds", 300),
             },
         )
+
+        if display["tool_input_truncated"]:
+            # Nobody saw all of this input, so it doesn't run whatever the answer.
+            event.cancel_tool = (
+                f"{tool_name} was not run: its input is {display['tool_input_size']} bytes, "
+                f"over the {APPROVAL_INPUT_MAX_BYTES}-byte limit a reviewer can see in full."
+            )
+            logger.info("Refused gated tool %s: input too large to review", tool_name)
+            return
 
         if approval.lower() not in ["y", "yes", "t", "approved"]:
             event.cancel_tool = f"User denied permission to run {tool_name}"

@@ -492,64 +492,70 @@ class TestAgentsRouter(unittest.TestCase):
         self.assertEqual(data[0]["active_session_count"], 0)
 
 
-class TestValidateSystemPromptSize(unittest.TestCase):
-    """Test cases for _validate_system_prompt_size — the pre-flight guardrail
-    that blocks a deploy/update before any AWS work if the user-authored
-    prompt alone risks blowing CreateAgentRuntime V2's environmentVariables cap."""
-
-    def _request(self, **overrides):
-        from app.routers.agents import AgentCreateRequest
-        defaults = dict(source="deploy", agent_description="", behavioral_guidelines="", output_expectations="")
-        defaults.update(overrides)
-        return AgentCreateRequest(**defaults)
-
-    def test_short_prompt_passes(self) -> None:
-        from app.routers.agents import _validate_system_prompt_size
-        _validate_system_prompt_size(self._request(agent_description="Be helpful."))  # should not raise
-
-    def test_long_prompt_is_rejected(self) -> None:
-        from app.routers.agents import _validate_system_prompt_size
-        from fastapi import HTTPException
-        with self.assertRaises(HTTPException) as ctx:
-            _validate_system_prompt_size(self._request(agent_description="a" * 600))
-        self.assertEqual(ctx.exception.status_code, 400)
-        self.assertIn("too large", ctx.exception.detail)
-
-    def test_sums_all_three_prompt_fields(self) -> None:
-        from app.routers.agents import _validate_system_prompt_size
-        from fastapi import HTTPException
-        with self.assertRaises(HTTPException):
-            _validate_system_prompt_size(self._request(
-                agent_description="a" * 200,
-                behavioral_guidelines="b" * 200,
-                output_expectations="c" * 200,
-            ))
-
-
 class TestConfigJsonEnvVar(unittest.TestCase):
     """Test cases for _config_json_env_var — the CreateAgentRuntime
-    environmentVariables total-payload size guard (AgentCore Runtime V2 caps
-    the aggregate environmentVariables payload at 1536 bytes)."""
+    environmentVariables total-payload size guard (AgentCore Runtime caps the
+    aggregate environmentVariables payload at 4000 bytes; Loom keeps the total
+    under MAX_ENV_VARS_TOTAL_BYTES)."""
+
+    OTHERS = {"AWS_REGION": "us-east-1"}
+
+    def _config_of_total(self, total: int) -> str:
+        """A config_json that brings the env var total to exactly ``total``."""
+        from app.services.deployment import env_vars_total_bytes
+
+        skeleton = '{"system_prompt": ""}'
+        fixed = env_vars_total_bytes(self.OTHERS) + len("AGENT_CONFIG_JSON") + len(skeleton)
+        return '{"system_prompt": "%s"}' % ("a" * (total - fixed))
+
+    def test_limit_sits_below_the_aws_maximum(self) -> None:
+        from app.services.deployment import MAX_ENV_VARS_TOTAL_BYTES
+
+        self.assertLess(MAX_ENV_VARS_TOTAL_BYTES, 4000)
+        self.assertGreaterEqual(MAX_ENV_VARS_TOTAL_BYTES, 3000)
 
     def test_small_config_passes_through_inline(self) -> None:
         from app.routers.agents import _config_json_env_var
 
         with patch("app.routers.agents.bake_config_into_artifact") as mock_bake:
-            result = _config_json_env_var('{"system_prompt": "hi"}', {"AWS_REGION": "us-east-1"}, "bucket", "key", "us-east-1")
+            result = _config_json_env_var('{"system_prompt": "hi"}', self.OTHERS, "bucket", "key", "us-east-1")
 
         mock_bake.assert_not_called()
         self.assertEqual(result, {"AGENT_CONFIG_JSON": '{"system_prompt": "hi"}'})
 
-    def test_large_config_is_baked_into_artifact(self) -> None:
+    def test_config_that_fills_the_limit_exactly_stays_inline(self) -> None:
+        from app.routers.agents import _config_json_env_var
+        from app.services.deployment import MAX_ENV_VARS_TOTAL_BYTES
+
+        config = self._config_of_total(MAX_ENV_VARS_TOTAL_BYTES)
+        with patch("app.routers.agents.bake_config_into_artifact") as mock_bake:
+            result = _config_json_env_var(config, self.OTHERS, "bucket", "key", "us-east-1")
+
+        mock_bake.assert_not_called()
+        self.assertEqual(result, {"AGENT_CONFIG_JSON": config})
+
+    def test_one_byte_over_the_limit_is_baked_into_artifact(self) -> None:
+        from app.routers.agents import _config_json_env_var
+        from app.services.deployment import MAX_ENV_VARS_TOTAL_BYTES
+
+        config = self._config_of_total(MAX_ENV_VARS_TOTAL_BYTES + 1)
+        with patch("app.routers.agents.bake_config_into_artifact") as mock_bake:
+            result = _config_json_env_var(config, self.OTHERS, "bucket", "key", "us-east-1")
+
+        mock_bake.assert_called_once_with("bucket", "key", config, "us-east-1")
+        self.assertEqual(result, {"AGENT_CONFIG_PATH": "agent_config.json"})
+
+    def test_a_prompt_the_old_limit_baked_now_stays_inline(self) -> None:
+        """1500 bytes of prompt went into the artifact under the old
+        1200-byte limit; it fits inline now."""
         from app.routers.agents import _config_json_env_var
 
-        large_config = '{"system_prompt": "%s"}' % ("a" * 1500)
+        config = '{"system_prompt": "%s"}' % ("a" * 1500)
         with patch("app.routers.agents.bake_config_into_artifact") as mock_bake:
-            result = _config_json_env_var(large_config, {"AWS_REGION": "us-east-1"}, "bucket", "key", "us-east-1")
+            result = _config_json_env_var(config, self.OTHERS, "bucket", "key", "us-east-1")
 
-        mock_bake.assert_called_once_with("bucket", "key", large_config, "us-east-1")
-        self.assertEqual(result, {"AGENT_CONFIG_PATH": "agent_config.json"})
-        self.assertNotIn("AGENT_CONFIG_JSON", result)
+        mock_bake.assert_not_called()
+        self.assertEqual(result, {"AGENT_CONFIG_JSON": config})
 
     def test_other_env_vars_count_toward_the_total(self) -> None:
         """A config_json that would fit alone can still need baking once the
@@ -557,7 +563,7 @@ class TestConfigJsonEnvVar(unittest.TestCase):
         from app.routers.agents import _config_json_env_var
 
         small_config = '{"system_prompt": "hi"}'
-        bulky_others = {f"VAR_{i}": "x" * 100 for i in range(20)}  # ~2100 bytes alone
+        bulky_others = {f"VAR_{i}": "x" * 200 for i in range(20)}  # ~4100 bytes alone
         with patch("app.routers.agents.bake_config_into_artifact") as mock_bake:
             result = _config_json_env_var(small_config, bulky_others, "bucket", "key", "us-east-1")
 

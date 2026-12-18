@@ -8,7 +8,6 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.db import Base, get_db
@@ -18,14 +17,12 @@ from app.models.agent import Agent
 from app.models.config_entry import ConfigEntry
 from app.models.integration import Integration
 from app.routers.agents import (
-    MAX_SYSTEM_PROMPT_BYTES,
     AgentCreateRequest,
     _CODE_INTERPRETER_PROMPT,
     _build_system_prompt,
     _get_attached_skill_prompt_text,
     _strip_generated_prompt_parts,
     _user_system_prompt,
-    _validate_system_prompt_size,
 )
 
 
@@ -248,16 +245,6 @@ class TestPromptRoundTrip(unittest.TestCase):
             behavioral_guidelines="Be brief.", code_interpreter_enabled=True,
         )
         self.assertEqual(_user_system_prompt(request), "You are a helpful bot.\n\nBe brief.")
-
-    def test_size_check_ignores_generated_parts(self):
-        """A legacy prompt that only exceeds the limit because of repeated
-        generated text must not block the redeploy that would fix it."""
-        bloated = "\n\n".join(["You are a helpful bot."] + [_CODE_INTERPRETER_PROMPT] * 40)
-        self.assertGreater(len(bloated.encode("utf-8")), MAX_SYSTEM_PROMPT_BYTES)
-        _validate_system_prompt_size(AgentCreateRequest(source="harness", agent_description=bloated))
-        too_long = AgentCreateRequest(source="harness", agent_description="x" * (MAX_SYSTEM_PROMPT_BYTES + 1))
-        with self.assertRaises(HTTPException):
-            _validate_system_prompt_size(too_long)
 
 
 class TestExportReturnsUserPrompt(unittest.TestCase):

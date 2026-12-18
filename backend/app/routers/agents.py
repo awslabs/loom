@@ -354,6 +354,156 @@ def _store_provider_api_key(
     )
 
 
+def _upsert_config_entry(
+    db: Session, agent_id: int, key: str, value: str, *, is_secret: bool, source: str,
+) -> None:
+    """Set one of an agent's config entries, adding it if it isn't there."""
+    entry = db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id, ConfigEntry.key == key).first()
+    if entry:
+        entry.value = value
+        entry.is_secret = is_secret
+        entry.source = source
+    else:
+        db.add(ConfigEntry(agent_id=agent_id, key=key, value=value, is_secret=is_secret, source=source))
+
+
+def _stored_agent_config(agent: Agent) -> dict[str, Any]:
+    """The agent's AGENT_CONFIG_JSON as a dict, or {} when absent or unreadable."""
+    for entry in agent.config_entries:
+        if entry.key == "AGENT_CONFIG_JSON":
+            try:
+                config = json.loads(entry.value)
+            except (json.JSONDecodeError, TypeError):
+                return {}
+            return config if isinstance(config, dict) else {}
+    return {}
+
+
+def _store_cognito_client(agent: Agent, request: "AgentCreateRequest", region: str, db: Session) -> None:
+    """Record the Cognito app client used for M2M tokens at invoke time.
+
+    The client secret goes to Secrets Manager under the agent's namespace,
+    where agent deletion finds and removes it.
+    """
+    if not request.authorizer_client_id:
+        return
+    _upsert_config_entry(
+        db, agent.id, "COGNITO_CLIENT_ID", request.authorizer_client_id, is_secret=False, source="env_var",
+    )
+    if request.authorizer_client_secret:
+        secret_arn = store_secret(
+            name=f"loom/agents/{agent.id}/cognito-client-secret",
+            secret_value=request.authorizer_client_secret,
+            region=region,
+            description=f"Cognito client secret for Loom agent {agent.id} (client_id: {request.authorizer_client_id})",
+        )
+        _upsert_config_entry(
+            db, agent.id, "COGNITO_CLIENT_SECRET_ARN", secret_arn, is_secret=True, source="secrets_manager",
+        )
+
+
+def _redeploy_provider(request: "AgentCreateRequest", stored_config: dict[str, Any]) -> str:
+    """The provider a redeployed custom agent runs with (issue #147).
+
+    The request's provider when it names one, otherwise the agent's stored
+    provider: ``provider`` defaults to bedrock, so an API caller that leaves
+    it out would otherwise move the agent onto Bedrock.
+    """
+    if "provider" in request.model_fields_set and request.provider:
+        return request.provider.lower()
+    return (stored_config.get("provider") or "bedrock").lower()
+
+
+def _validate_redeploy_provider(
+    provider: str, request: "AgentCreateRequest", stored_config: dict[str, Any], db: Session,
+) -> None:
+    """Create-time provider checks, except that a key already stored for the
+    same provider stands in for ``api_key``."""
+    if provider not in SUPPORTED_PROVIDER_IDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported provider '{provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
+        )
+    if provider == "litellm":
+        from app.services.litellm import get_agent_base_url
+        if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="LiteLLM is not configured — set it up in Settings → Models first"
+            )
+    elif provider != "bedrock" and not request.api_key:
+        same_provider = (stored_config.get("provider") or "bedrock").lower() == provider
+        if not (same_provider and stored_config.get("api_key_secret_arn")):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Field 'api_key' is required for provider '{provider}'"
+            )
+
+
+def _revoke_litellm_key(agent: Agent, db: Session) -> None:
+    """Revoke the agent's LiteLLM virtual key and forget its alias."""
+    entry = db.query(ConfigEntry).filter(
+        ConfigEntry.agent_id == agent.id, ConfigEntry.key == "LITELLM_VIRTUAL_KEY_ALIAS"
+    ).first()
+    if not entry:
+        return
+    if entry.value == f"loom-agent-{agent.id}":
+        from app.services.litellm import revoke_virtual_key
+        revoke_virtual_key(entry.value, db)
+    else:
+        logger.warning("Skipping revoke of LiteLLM key alias: not owned by agent %s", agent.id)
+    db.delete(entry)
+
+
+def _redeploy_provider_credentials(
+    agent: Agent,
+    request: "AgentCreateRequest",
+    provider: str,
+    stored_config: dict[str, Any],
+    region: str,
+    db: Session,
+) -> tuple[str, str]:
+    """``base_url`` and ``api_key_secret_arn`` for a redeployed custom agent.
+
+    Mirrors the create path (issue #147). LiteLLM gets the Settings-managed
+    connection and a fresh virtual key scoped to the new allowed models.
+    Other providers take a newly supplied key, or keep the stored one when
+    the provider hasn't changed. An agent leaving LiteLLM has its key revoked.
+    """
+    same_provider = (stored_config.get("provider") or "bedrock").lower() == provider
+    stored_base_url = (stored_config.get("base_url") or "") if same_provider else ""
+    stored_secret_arn = (stored_config.get("api_key_secret_arn") or "") if same_provider else ""
+    group = agent.get_tags().get("loom:group")
+
+    if provider != "litellm":
+        _revoke_litellm_key(agent, db)
+    if provider == "bedrock":
+        return "", ""
+
+    if provider == "litellm":
+        # As on create: never take a client-supplied key for LiteLLM.
+        from app.services.litellm import get_agent_base_url, vend_virtual_key
+        base_url = get_agent_base_url(db) or stored_base_url or request.base_url or ""
+        allowed_ids = request.allowed_model_ids or [request.model_id]
+        virtual_key = vend_virtual_key(agent.id, agent.name, allowed_ids, db)
+        if not virtual_key:
+            logger.warning("Could not vend a LiteLLM virtual key for agent %s; keeping the stored key", agent.id)
+            return base_url, stored_secret_arn
+        secret_arn = _store_provider_api_key(agent.id, agent.name, provider, virtual_key, region, group)
+        _upsert_config_entry(
+            db, agent.id, "LITELLM_VIRTUAL_KEY_ALIAS", f"loom-agent-{agent.id}", is_secret=False, source="litellm",
+        )
+    elif request.api_key:
+        base_url = request.base_url or stored_base_url
+        secret_arn = _store_provider_api_key(agent.id, agent.name, provider, request.api_key, region, group)
+    else:
+        return request.base_url or stored_base_url, stored_secret_arn
+    _upsert_config_entry(
+        db, agent.id, "LLM_PROVIDER_API_KEY_SECRET_ARN", secret_arn, is_secret=True, source="secrets_manager",
+    )
+    return base_url, secret_arn
+
+
 def compute_active_session_count(agent_id: int, db: Session) -> int:
     """Count sessions that are likely still warm in AWS."""
     timeout_seconds = int(os.getenv("LOOM_SESSION_IDLE_TIMEOUT_SECONDS", "300"))
@@ -2118,29 +2268,7 @@ def _deploy_agent_background(
                 })
 
                 # Store Cognito client credentials for token retrieval
-                if request.authorizer_client_id:
-                    db.add(ConfigEntry(
-                        agent_id=agent.id,
-                        key="COGNITO_CLIENT_ID",
-                        value=request.authorizer_client_id,
-                        is_secret=False,
-                        source="env_var",
-                    ))
-                if request.authorizer_client_id and request.authorizer_client_secret:
-                    secret_name = f"loom/agents/{agent.id}/cognito-client-secret"
-                    secret_arn = store_secret(
-                        name=secret_name,
-                        secret_value=request.authorizer_client_secret,
-                        region=region,
-                        description=f"Cognito client secret for Loom agent {agent.id} (client_id: {request.authorizer_client_id})",
-                    )
-                    db.add(ConfigEntry(
-                        agent_id=agent.id,
-                        key="COGNITO_CLIENT_SECRET_ARN",
-                        value=secret_arn,
-                        is_secret=True,
-                        source="secrets_manager",
-                    ))
+                _store_cognito_client(agent, request, region, db)
 
             db.commit()
         except Exception as e:
@@ -2177,6 +2305,8 @@ def _update_deploy_agent_background(
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
     prompt_cache_block: dict[str, Any] | None = None,
+    provider: str = "bedrock",
+    stored_config: dict[str, Any] | None = None,
 ) -> None:
     """Background task that updates an existing deploy-type agent runtime in-place.
 
@@ -2355,10 +2485,16 @@ def _update_deploy_agent_background(
             logger.error("Failed to build artifact for agent %s: %s", agent.id, e)
             return
 
+        agent_base_url, api_key_secret_arn = _redeploy_provider_credentials(
+            agent, request, provider, stored_config or {}, region, db,
+        )
         config_json = json.dumps({
             "system_prompt": system_prompt,
             "model_id": request.model_id,
             "max_tokens": model_max_tokens,
+            "provider": provider,
+            "base_url": agent_base_url,
+            "api_key_secret_arn": api_key_secret_arn,
             "integrations": integrations_config,
             "guardrail": guardrail_block,
             "prompt_cache": prompt_cache_block,
@@ -2374,16 +2510,11 @@ def _update_deploy_agent_background(
         runtime_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         runtime_env_vars.update(_config_json_env_var(config_json, runtime_env_vars, artifact_bucket, artifact_key, region))
 
-        # Replace config entries
-        db.query(ConfigEntry).filter(ConfigEntry.agent_id == agent_id).delete()
+        # Rewrite only the env var entries. The rest (provider key and LiteLLM
+        # alias, Cognito client, anything set through PUT /config) stay, since
+        # invocation and agent deletion depend on them (issue #147).
         for key, value in env_vars.items():
-            db.add(ConfigEntry(
-                agent_id=agent.id,
-                key=key,
-                value=value,
-                is_secret=False,
-                source="env_var",
-            ))
+            _upsert_config_entry(db, agent.id, key, value, is_secret=False, source="env_var")
         db.commit()
 
         lifecycle_config = None
@@ -2469,6 +2600,7 @@ def _update_deploy_agent_background(
                     "allowed_clients": stored_clients,
                     "allowed_scopes": request.authorizer_allowed_scopes,
                 })
+                _store_cognito_client(agent, request, region, db)
 
             db.commit()
             logger.info("Deploy agent update complete: agent=%s runtime_id=%s", agent_id, agent.runtime_id)
@@ -4163,8 +4295,11 @@ def redeploy_deploy_agent(
             detail="Only deploy-type agents can be updated via this endpoint",
         )
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
-    guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", request.provider, db)
-    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", request.provider)
+    stored_config = _stored_agent_config(agent)
+    provider = _redeploy_provider(request, stored_config)
+    _validate_redeploy_provider(provider, request, stored_config, db)
+    guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
+    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4337,6 +4472,8 @@ def redeploy_deploy_agent(
         account_id=account_id,
         guardrail_block=guardrail_block,
         prompt_cache_block=prompt_cache_block,
+        provider=provider,
+        stored_config=stored_config,
     )
 
     return _agent_response(agent, db)

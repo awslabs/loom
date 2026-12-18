@@ -1,5 +1,6 @@
 import { apiFetch } from "./client";
 import type {
+  RunLimits,
   AgentResponse,
   AgentRegisterRequest,
   AgentDeployRequest,
@@ -147,6 +148,8 @@ export interface LoomDefaults {
   idle_timeout_seconds: number;
   max_lifetime_seconds: number;
   region: string;
+  /** Ceilings for run limits an owner leaves unset (issue #97); null = no limit. */
+  run_limits?: RunLimits;
 }
 
 export function fetchDefaults(): Promise<LoomDefaults> {

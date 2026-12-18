@@ -13,6 +13,7 @@ import type {
   SSEElicitationRequest,
   SSETokenInfo,
   SSEGuardrail,
+  SSELimitReached,
 } from "./types";
 
 export function listSessions(agentId: number, userId?: string): Promise<SessionResponse[]> {
@@ -56,6 +57,7 @@ export interface StreamCallbacks {
   onElicitationRequest?: (data: SSEElicitationRequest) => void;
   onTokenInfo?: (data: SSETokenInfo) => void;
   onGuardrail?: (data: SSEGuardrail) => void;
+  onLimitReached?: (data: SSELimitReached) => void;
 }
 
 export async function invokeAgentStream(
@@ -172,6 +174,9 @@ export async function invokeAgentStream(
               break;
             case "guardrail":
               callbacks.onGuardrail?.(parsed as SSEGuardrail);
+              break;
+            case "limit_reached":
+              callbacks.onLimitReached?.(parsed as SSELimitReached);
               break;
           }
         } catch {

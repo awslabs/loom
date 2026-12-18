@@ -81,6 +81,16 @@ from app.services.harness import (
     delete_harness as delete_harness_api,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
+from app.services.run_limits import (
+    CONFIRMATION_TOOL,
+    RunLimits,
+    ceilings_from_config,
+    default_ceilings,
+    resolve_ceilings,
+    validate_allowed_tools,
+    validate_owner_limits,
+    with_required_tools,
+)
 from app.services.redaction import caller_error_detail, public_error_message
 from app.services.guardrails import (
     GuardrailError,
@@ -171,6 +181,13 @@ class PromptCacheSelection(BaseModel):
     ttl: Literal["5m", "1h"] = Field(default="5m", description="Cache entry lifetime (1h needs a model that supports it)")
 
 
+class RunLimitsSelection(BaseModel):
+    """The owner's per-run ceilings (issue #97). Unset fields use Loom defaults."""
+    max_iterations: int | None = Field(None, ge=1, description="Model calls (agent loop iterations) per invocation")
+    timeout_seconds: int | None = Field(None, ge=1, description="Wall-clock time per invocation")
+    max_output_tokens: int | None = Field(None, ge=1, description="Output tokens across all model calls of an invocation")
+
+
 class AgentCreateRequest(BaseModel):
     """Unified request model that accepts register, deploy, or harness payloads."""
     source: str = Field(default="register", description="Creation mode: 'register', 'deploy', or 'harness'")
@@ -219,6 +236,8 @@ class AgentCreateRequest(BaseModel):
     # Guardrail selection (issue #17) — omitted means inherit the global default
     guardrail: GuardrailSelection | None = Field(None, description="Bedrock guardrail selection: inherit the default, custom, or none")
     prompt_cache: PromptCacheSelection | None = Field(None, description="Bedrock prompt caching (custom agents, bedrock provider)")
+    run_limits: RunLimitsSelection | None = Field(None, description="Per-run ceilings a caller can only lower (issue #97)")
+    allowed_tools: list[str] | None = Field(None, description="Managed agents only: harness allowedTools (tool names or '*', '@builtin', '@server', '@server/tool'); omit for all tools")
 
 
 class AgentResponse(BaseModel):
@@ -276,6 +295,10 @@ class AgentResponse(BaseModel):
     guardrail_supported: dict[str, bool] = Field(default_factory=lambda: {"enforce": False, "monitor": False})
     # The prompt_cache block baked into AGENT_CONFIG_JSON, or None when off.
     prompt_cache: dict[str, Any] | None = None
+    # Effective per-run ceilings (issue #97); null fields mean no limit.
+    run_limits: dict[str, int | None] | None = None
+    # Managed agents: the harness allowedTools list, or None for all tools.
+    allowed_tools: list[str] | None = None
 
 
 class ConfigEntryResponse(BaseModel):
@@ -726,6 +749,11 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     result.prompt_cache = prompt_cache_block_from_config_json(
         next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
     )
+    stored_config = _stored_agent_config(agent)
+    if agent.source in ("deploy", "harness") and stored_config:
+        result.run_limits = ceilings_from_config(stored_config).to_dict()
+        stored_tools = stored_config.get("allowed_tools")
+        result.allowed_tools = stored_tools if agent.source == "harness" and isinstance(stored_tools, list) else None
     if inv_count > 0 and grand_total > 0:
         result.cost_summary = {
             "total_input_tokens": total_input,
@@ -861,6 +889,82 @@ def _prompt_cache_block_or_422(request: AgentCreateRequest, source: str, provide
             detail="Prompt caching is only available with the bedrock provider",
         )
     return {"enabled": True, "ttl": selection.ttl}
+
+
+def _run_limits_or_422(request: AgentCreateRequest) -> RunLimits:
+    """The effective ceilings to bake into a deployed agent (issue #97).
+
+    The owner's values win, then the legacy ``harness_max_iterations``
+    field, then Loom defaults.
+    """
+    selection = request.run_limits
+    owner = RunLimits(
+        max_iterations=(selection.max_iterations if selection else None) or request.harness_max_iterations,
+        timeout_seconds=selection.timeout_seconds if selection else None,
+        max_output_tokens=selection.max_output_tokens if selection else None,
+    )
+    try:
+        validate_owner_limits(owner)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return resolve_ceilings(owner)
+
+
+def _allowed_tools_or_422(request: AgentCreateRequest, source: str) -> list[str] | None:
+    """The validated ``allowed_tools`` list, or None for all tools.
+
+    It's the harness's allowedTools, so custom agents refuse it rather than
+    silently ignoring it: their tools are exactly what they're deployed with.
+    """
+    if request.allowed_tools is None:
+        return None
+    if source != "harness":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="allowed_tools is only available for managed agents",
+        )
+    try:
+        return validate_allowed_tools(request.allowed_tools)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+
+def _redeploy_run_limits(request: AgentCreateRequest, stored_config: dict[str, Any]) -> RunLimits:
+    """Redeploy ceilings: the request's, or the stored ones when it sends none.
+
+    As with the provider (issue #147), a redeploy keeps what it doesn't
+    rewrite, so a client that omits ``run_limits`` doesn't reset the owner's
+    ceilings to the defaults. Sending ``run_limits: null`` resets them.
+    """
+    if "run_limits" not in request.model_fields_set and request.harness_max_iterations is None:
+        return ceilings_from_config(stored_config)
+    return _run_limits_or_422(request)
+
+
+def _redeploy_allowed_tools(
+    request: AgentCreateRequest, source: str, stored_config: dict[str, Any],
+) -> list[str] | None:
+    """Redeploy allowed tools: the request's, or the stored list when it sends none.
+
+    Omitting the field must not widen a managed agent back to every tool;
+    ``allowed_tools: null`` does that explicitly.
+    """
+    if "allowed_tools" not in request.model_fields_set:
+        stored = stored_config.get("allowed_tools")
+        return validate_allowed_tools(stored) if source == "harness" and isinstance(stored, list) and stored else None
+    return _allowed_tools_or_422(request, source)
+
+
+def _harness_allowed_tools(allowed_tools: list[str] | None, deploy_tools: list[dict[str, Any]] | None) -> list[str] | None:
+    """The allowedTools to send for a harness, with user_confirmation kept.
+
+    When the agent has the human-confirmation tool, leaving it out of
+    allowedTools would stop approvals from happening without any error.
+    """
+    has_confirmation = any(
+        isinstance(t, dict) and t.get("name") == CONFIRMATION_TOOL for t in deploy_tools or []
+    )
+    return with_required_tools(allowed_tools, [CONFIRMATION_TOOL] if has_confirmation else [])
 
 
 def prompt_cache_block_from_config_json(config_json: str | None) -> dict[str, Any] | None:
@@ -1311,6 +1415,8 @@ def get_defaults(user: UserInfo = Depends(require_scopes("agent:read"))) -> dict
         "idle_timeout_seconds": int(os.getenv("LOOM_SESSION_IDLE_TIMEOUT_SECONDS", "300")),
         "max_lifetime_seconds": int(os.getenv("LOOM_SESSION_MAX_LIFETIME_SECONDS", "3600")),
         "region": DEFAULT_REGION,
+        # Ceilings an agent gets for the run limits its owner leaves unset (issue #97).
+        "run_limits": default_ceilings().to_dict(),
     }
 
 
@@ -1517,6 +1623,8 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
     prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
+    run_limits_block = _run_limits_or_422(request).to_dict()
+    _allowed_tools_or_422(request, "deploy")
     if provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -1809,6 +1917,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
         account_id=account_id,
         guardrail_block=guardrail_block,
         prompt_cache_block=prompt_cache_block,
+        run_limits_block=run_limits_block,
     )
 
     return response_data
@@ -1828,6 +1937,7 @@ def _deploy_agent_background(
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
     prompt_cache_block: dict[str, Any] | None = None,
+    run_limits_block: dict[str, int | None] | None = None,
 ) -> None:
     """Background task that performs the actual deployment steps.
 
@@ -2130,6 +2240,7 @@ def _deploy_agent_background(
             "integrations": integrations_config,
             "guardrail": guardrail_block,
             "prompt_cache": prompt_cache_block,
+            "run_limits": run_limits_block or resolve_ceilings(None).to_dict(),
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -2307,6 +2418,7 @@ def _update_deploy_agent_background(
     prompt_cache_block: dict[str, Any] | None = None,
     provider: str = "bedrock",
     stored_config: dict[str, Any] | None = None,
+    run_limits_block: dict[str, int | None] | None = None,
 ) -> None:
     """Background task that updates an existing deploy-type agent runtime in-place.
 
@@ -2498,6 +2610,7 @@ def _update_deploy_agent_background(
             "integrations": integrations_config,
             "guardrail": guardrail_block,
             "prompt_cache": prompt_cache_block,
+            "run_limits": run_limits_block or resolve_ceilings(None).to_dict(),
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -2652,6 +2765,8 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", harness_provider, db)
     _prompt_cache_block_or_422(request, "harness", harness_provider)
+    harness_run_limits = _run_limits_or_422(request)
+    harness_allowed_tools = _allowed_tools_or_422(request, "harness")
     if harness_provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -2881,8 +2996,10 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         mcp_snapshots=mcp_snapshots,
         memory_snapshots=memory_snapshots,
         extra_harness_tools=extra_harness_tools,
-        max_iterations=request.harness_max_iterations,
+        max_iterations=harness_run_limits.max_iterations,
         max_tokens=request.harness_max_tokens,
+        run_limits=harness_run_limits,
+        allowed_tools=harness_allowed_tools,
         authorizer_config=authorizer_config,
         network_mode=request.network_mode,
         vpc_subnet_ids=harness_vpc_subnet_ids,
@@ -2934,6 +3051,8 @@ def _deploy_harness_background(
     provider: str = "bedrock",
     base_url: str | None = None,
     guardrail_block: dict[str, Any] | None = None,
+    run_limits: RunLimits | None = None,
+    allowed_tools: list[str] | None = None,
 ) -> None:
     """Background task that creates credential providers and the harness in AWS."""
     db = SessionLocal()
@@ -3161,6 +3280,8 @@ def _deploy_harness_background(
                 "deploy_tools": harness_tools,
                 "max_iterations": max_iterations,
             },
+            "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
+            "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
@@ -3213,6 +3334,9 @@ def _deploy_harness_background(
             tools=harness_tools if harness_tools else None,
             max_iterations=max_iterations,
             max_tokens=max_tokens,
+            timeout_seconds=(run_limits or resolve_ceilings(None)).timeout_seconds,
+            max_output_tokens=(run_limits or resolve_ceilings(None)).max_output_tokens,
+            allowed_tools=_harness_allowed_tools(allowed_tools, harness_tools),
             authorizer_config=authorizer_config,
             network_mode=network_mode,
             vpc_subnet_ids=vpc_subnet_ids,
@@ -3318,6 +3442,8 @@ def _update_harness_background(
     litellm_cp_name: str | None = None,
     litellm_cp_arn: str | None = None,
     guardrail_block: dict[str, Any] | None = None,
+    run_limits: RunLimits | None = None,
+    allowed_tools: list[str] | None = None,
 ) -> None:
     """Background task that updates an existing harness via UpdateHarness API."""
     db = SessionLocal()
@@ -3479,6 +3605,8 @@ def _update_harness_background(
                 "deploy_tools": harness_tools,
                 "max_iterations": max_iterations,
             },
+            "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
+            "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
@@ -3504,6 +3632,9 @@ def _update_harness_background(
             tools=harness_tools if harness_tools else None,
             max_iterations=max_iterations,
             max_tokens=max_tokens,
+            timeout_seconds=(run_limits or resolve_ceilings(None)).timeout_seconds,
+            max_output_tokens=(run_limits or resolve_ceilings(None)).max_output_tokens,
+            allowed_tools=_harness_allowed_tools(allowed_tools, harness_tools),
             authorizer_config=authorizer_config,
             network_mode=network_mode,
             vpc_subnet_ids=vpc_subnet_ids,
@@ -4300,6 +4431,8 @@ def redeploy_deploy_agent(
     _validate_redeploy_provider(provider, request, stored_config, db)
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
     prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
+    run_limits_block = _redeploy_run_limits(request, stored_config).to_dict()
+    _allowed_tools_or_422(request, "deploy")
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4474,6 +4607,7 @@ def redeploy_deploy_agent(
         prompt_cache_block=prompt_cache_block,
         provider=provider,
         stored_config=stored_config,
+        run_limits_block=run_limits_block,
     )
 
     return _agent_response(agent, db)
@@ -4502,6 +4636,9 @@ def redeploy_harness_agent(
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", request.provider, db)
     _prompt_cache_block_or_422(request, "harness", request.provider)
+    stored_harness_config = _stored_agent_config(agent)
+    harness_run_limits = _redeploy_run_limits(request, stored_harness_config)
+    harness_allowed_tools = _redeploy_allowed_tools(request, "harness", stored_harness_config)
 
     if not agent.harness_id:
         raise HTTPException(
@@ -4729,8 +4866,10 @@ def redeploy_harness_agent(
         mcp_snapshots=mcp_snapshots,
         memory_snapshots=update_memory_snapshots,
         extra_harness_tools=extra_harness_tools,
-        max_iterations=request.harness_max_iterations,
+        max_iterations=harness_run_limits.max_iterations,
         max_tokens=request.harness_max_tokens,
+        run_limits=harness_run_limits,
+        allowed_tools=harness_allowed_tools,
         authorizer_config=authorizer_config,
         network_mode=request.network_mode,
         vpc_subnet_ids=update_vpc_subnet_ids,
@@ -4913,6 +5052,13 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
                 ) if k in block
             }}
 
+    # Per-run ceilings and managed-agent allowed tools (issue #97), in the
+    # create/redeploy request's shape.
+    if agent.source in ("deploy", "harness") and isinstance(agent_config.get("run_limits"), dict):
+        data["run_limits"] = RunLimits.from_dict(agent_config["run_limits"]).to_dict()
+    if agent.source == "harness" and isinstance(agent_config.get("allowed_tools"), list):
+        data["allowed_tools"] = agent_config["allowed_tools"]
+
     # Prompt caching (issue #94), in the create/redeploy request's shape.
     prompt_cache = agent_config.get("prompt_cache")
     if isinstance(prompt_cache, dict) and prompt_cache.get("enabled"):
@@ -4961,7 +5107,11 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
             data["authorizer"] = ac.name
 
     if agent.source == "harness":
-        max_iterations = agent_config.get("max_iterations") or agent_config.get("harness", {}).get("max_iterations")
+        max_iterations = (
+            agent_config.get("max_iterations")
+            or (agent_config.get("harness_config") or {}).get("max_iterations")
+            or (agent_config.get("harness") or {}).get("max_iterations")
+        )
         if max_iterations:
             data["max_iterations"] = max_iterations
         max_tokens = agent_config.get("max_tokens") or agent_config.get("harness", {}).get("max_tokens")

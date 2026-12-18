@@ -155,6 +155,13 @@ The optional top-level `guardrail` config key (same schema as `strands_agent`; a
 - Other models run uncached, since a non-Claude Bedrock model may reject a cache point.
 - LiteLLM only forwards the TTL to models that support extended TTLs; others use Bedrock's default of 5 minutes.
 
+**Run limits (issue #97):** the optional top-level `run_limits` config key holds the owner's ceilings (`max_iterations`, `timeout_seconds`, `max_output_tokens`), which Loom writes at deploy time. Each invocation's payload may carry `run_limits` too; values above a ceiling are lowered to it.
+- ADK has no turn, time or output-token limit beyond `RunConfig.max_llm_calls`, which raises mid-turn. So `RunLimitsPlugin` (`src/integrations/run_limits.py`) checks all three in `before_model_callback`. When one is reached, it answers in the model's place with a short text response, so the turn ends on a model message, not on a tool result with no reply, and the session stays valid for the next prompt. The handler doesn't stream that text.
+- `max_llm_calls` is set one past `max_iterations` as a backstop. If it fires, `LlmCallsLimitExceededError` is reported as the same limit.
+- The output-token budget reads the leg's measured usage (`LegUsage`). Checks fall between model calls, so a call already under way finishes.
+- A run ended by a limit emits `{"limit_reached": {"limit": ..., "stop_reason": ...}}` after the usage event, using the harness's stop reasons (`max_iterations_exceeded`, `timeout_exceeded`, `max_output_tokens_exceeded`).
+- Limits apply per leg: a prompt, or one approval resume. The current leg's limiter is held in a `ContextVar`, since the runner and its plugin are shared across callers.
+
 ### Observability (OTEL)
 
 `TelemetryPlugin` (`src/telemetry.py`) is a `BasePlugin` producing the same span hierarchy as `strands_agent`'s `TelemetryHook`: `agent.invocation` (root, per request) with `tool.call` and `model.call` child spans. ADK splits success/error into separate callback pairs (`after_*_callback` / `on_*_error_callback`), both of which close the same pending span so the resulting span shape matches Strands' output exactly.

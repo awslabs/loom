@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import type { SSESessionStart, SSESessionEnd, SSEApprovalRequest, SSEApprovalResolved, SSEElicitationRequest, SSETokenInfo, SSEGuardrail, GuardrailRef } from "@/api/types";
+import type { SSESessionStart, SSESessionEnd, SSEApprovalRequest, SSEApprovalResolved, SSEElicitationRequest, SSETokenInfo, SSEGuardrail, SSELimitReached, RunLimits, GuardrailRef } from "@/api/types";
 import { invokeAgentStream, invokeAgentWs, type WsInvokeController } from "@/api/invocations";
 import { friendlyInvokeError } from "@/lib/errors";
 
@@ -15,7 +15,9 @@ export type StreamSegment =
   | { type: "approval_request"; data: SSEApprovalRequest }
   | { type: "approval_resolved"; data: SSEApprovalResolved }
   | { type: "elicitation_request"; data: SSEElicitationRequest; resolvedSummary?: string }
-  | { type: "guardrail"; data: SSEGuardrail };
+  | { type: "guardrail"; data: SSEGuardrail }
+  /** A run limit ended the agent loop; `limits` are the run's limits from session_start. */
+  | { type: "limit_reached"; data: SSELimitReached; limits?: RunLimits };
 
 interface InvokeSnapshot {
   streamedText: string;
@@ -165,6 +167,11 @@ async function _startInvoke(
         onGuardrail: (data) => {
           const cur = _get(agentId);
           _update(agentId, { segments: [...cur.segments, { type: "guardrail" as const, data }] });
+        },
+        onLimitReached: (data) => {
+          const cur = _get(agentId);
+          const limits = cur.sessionStart?.run_limits;
+          _update(agentId, { segments: [...cur.segments, { type: "limit_reached" as const, data, limits }] });
         },
         onSessionEnd: (data) => {
           _update(agentId, { sessionEnd: data, isStreaming: false, currentToolName: null });

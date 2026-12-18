@@ -63,6 +63,19 @@ export interface AgentResponse {
   guardrail_details?: GuardrailDetails | null;
   /** Bedrock prompt caching baked in at the last deploy (issue #94); null = off. */
   prompt_cache?: PromptCacheConfig | null;
+  /** Per-run ceilings baked in at the last deploy (issue #97); a caller can only lower them. */
+  run_limits?: RunLimits | null;
+  /** Managed agents: the harness's allowed tools; null = every tool. */
+  allowed_tools?: string[] | null;
+}
+
+export type RunLimitName = "max_iterations" | "timeout_seconds" | "max_output_tokens";
+
+/** Per-run limits (issue #97). null/absent = no limit on that dimension. */
+export interface RunLimits {
+  max_iterations?: number | null;
+  timeout_seconds?: number | null;
+  max_output_tokens?: number | null;
 }
 
 export type PromptCacheTtl = "5m" | "1h";
@@ -264,6 +277,9 @@ export interface AgentHarnessDeployRequest {
   harness_max_iterations: number | null;
   harness_max_tokens: number | null;
   harness_tools?: Record<string, unknown>[];
+  run_limits?: RunLimits | null;
+  /** The harness's allowedTools: names or '*', '@builtin', '@server', '@server/tool'. Omit for every tool. */
+  allowed_tools?: string[] | null;
   code_interpreter_enabled: boolean;
   code_interpreter_region: string;
   code_interpreter_network_mode: string;
@@ -316,6 +332,7 @@ export interface AgentDeployRequest {
   tags?: Record<string, string>;
   guardrail?: GuardrailRequest | null;
   prompt_cache?: PromptCacheConfig | null;
+  run_limits?: RunLimits | null;
 }
 
 export interface AgentDeployMeta {
@@ -429,6 +446,12 @@ export interface InvokeRequest {
   /** Runtime guardrail selection — must match the agent's primary or an `allowed` entry. */
   guardrail_id?: string;
   guardrail_version?: string;
+  /** Per-run limits (issue #97): each can only lower the agent's ceiling. */
+  max_iterations?: number;
+  timeout_seconds?: number;
+  max_output_tokens?: number;
+  /** Managed agents only: a subset of the agent's allowed tools. */
+  allowed_tools?: string[];
 }
 
 export interface InvocationResponse {
@@ -752,6 +775,18 @@ export interface SSESessionStart {
   token_source?: string;
   has_token?: boolean;
   user_token?: SSETokenInfo;
+  /** The limits this run is held to (issue #97). */
+  run_limits?: RunLimits;
+  /** Limits the request asked to raise, held at the agent's ceiling instead. */
+  run_limits_clamped?: RunLimitName[];
+  /** Managed agents: the allowed tools this run was sent with. */
+  allowed_tools?: string[];
+}
+
+/** A run limit ended the agent's loop before it finished (issue #97). */
+export interface SSELimitReached {
+  limit: RunLimitName;
+  stop_reason: string;
 }
 
 export interface SSEChunk {

@@ -38,6 +38,14 @@ from app.routers.utils import (
 from app.services.agentcore import invoke_agent, invoke_agent_ws
 from app.services.redaction import caller_error_detail, public_error_message
 from app.services.harness import invoke_harness_stream
+from app.services.run_limits import (
+    CONFIRMATION_TOOL,
+    RunLimits,
+    ceilings_from_config,
+    narrow,
+    narrow_allowed_tools,
+    sanitize_limit_reached,
+)
 from app.services.guardrails import (
     GuardrailError,
     guardrail_block_from_config_json,
@@ -174,6 +182,56 @@ class InvokeRequest(BaseModel):
     connector_ids: list[int] | None = Field(default=None, description="User-enabled MCP connector IDs for runtime tool access")
     guardrail_id: str | None = Field(default=None, max_length=2048, description="Per-invocation guardrail (must be the agent's guardrail or an allowed alternate)")
     guardrail_version: str | None = Field(default=None, max_length=16, description="Version for guardrail_id (default DRAFT)")
+    # Per-run limits (issue #97). Each can only lower the agent's ceiling; a
+    # higher value is lowered to the ceiling and reported in session_start.
+    max_iterations: int | None = Field(default=None, ge=1, description="Model calls (agent loop iterations) for this run")
+    timeout_seconds: int | None = Field(default=None, ge=1, description="Wall-clock seconds for this run")
+    max_output_tokens: int | None = Field(default=None, ge=1, description="Output tokens across all model calls of this run")
+    allowed_tools: list[str] | None = Field(default=None, max_length=64, description="Managed agents only: a subset of the agent's allowed tools for this run")
+
+
+def _resolve_run_settings(
+    agent: Agent, request_body: InvokeRequest,
+) -> tuple[RunLimits, list[str], list[str] | None]:
+    """Effective limits, the fields lowered to a ceiling, and allowed tools.
+
+    The agent owner's ceilings come from AGENT_CONFIG_JSON (Loom defaults
+    when unset); the caller can only narrow them (issue #97).
+    """
+    config: dict[str, Any] = {}
+    raw = next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            config = parsed if isinstance(parsed, dict) else {}
+        except (json.JSONDecodeError, TypeError):
+            config = {}
+    requested = RunLimits(
+        max_iterations=request_body.max_iterations,
+        timeout_seconds=request_body.timeout_seconds,
+        max_output_tokens=request_body.max_output_tokens,
+    )
+    effective, clamped = narrow(requested, ceilings_from_config(config))
+
+    if agent.source != "harness":
+        if request_body.allowed_tools is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="allowed_tools is only available for managed agents",
+            )
+        return effective, clamped, None
+    stored_tools = config.get("allowed_tools")
+    deploy_tools = (config.get("harness_config") or {}).get("deploy_tools") or []
+    required = [CONFIRMATION_TOOL] if any(
+        isinstance(t, dict) and t.get("name") == CONFIRMATION_TOOL for t in deploy_tools
+    ) else []
+    try:
+        allowed_tools = narrow_allowed_tools(
+            request_body.allowed_tools, stored_tools if isinstance(stored_tools, list) else None, required,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return effective, clamped, allowed_tools
 
 
 class InvocationResponse(BaseModel):
@@ -409,6 +467,36 @@ def _validate_guardrail_selection(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+def _add_run_limits(
+    data: dict[str, Any], run_limits: RunLimits | None, clamped: list[str] | None,
+    allowed_tools: list[str] | None = None,
+) -> None:
+    """Report the limits a run actually got in its session_start event."""
+    if run_limits is not None:
+        data["run_limits"] = run_limits.to_dict()
+    if clamped:
+        data["run_limits_clamped"] = list(clamped)
+    if allowed_tools is not None:
+        data["allowed_tools"] = list(allowed_tools)
+
+
+def _harness_run_kwargs(run_limits: RunLimits | None, allowed_tools: list[str] | None) -> dict[str, Any]:
+    """InvokeHarness overrides for one run, sent on the first leg and every resume.
+
+    Each value overrides the harness default for that call, so every leg
+    has to carry them; a resume without them would run with the harness's
+    deploy-time values instead of the caller's narrower ones.
+    """
+    kwargs: dict[str, Any] = {}
+    if run_limits is not None:
+        kwargs["max_iterations"] = run_limits.max_iterations
+        kwargs["timeout_seconds"] = run_limits.timeout_seconds
+        kwargs["max_tokens"] = run_limits.max_output_tokens
+    if allowed_tools is not None:
+        kwargs["allowed_tools"] = allowed_tools
+    return kwargs
+
+
 def format_sse_event(event: str, data: dict) -> str:
     """
     Format a Server-Sent Event message.
@@ -585,6 +673,8 @@ async def invoke_agent_stream(
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
     guardrail_override: dict[str, str] | None = None,
+    run_limits: RunLimits | None = None,
+    run_limits_clamped: list[str] | None = None,
 ) -> AsyncGenerator[str, None]:
     """
     Invoke the agent and yield SSE events as the response streams.
@@ -644,6 +734,7 @@ async def invoke_agent_stream(
     session_start_data["delegation_mode"] = delegation_mode
     if delegation_mode == "obo":
         session_start_data["has_user_access_token"] = bool(user_access_token)
+    _add_run_limits(session_start_data, run_limits, run_limits_clamped)
     yield format_sse_event("session_start", session_start_data)
 
     # Validate OBO precondition: user access token must be present
@@ -688,6 +779,7 @@ async def invoke_agent_stream(
             supports_elicitation=supports_elicitation,
             user_access_token=user_access_token,
             guardrail=guardrail_override,
+            run_limits=run_limits.to_dict() if run_limits else None,
         )
 
         # Stream chunks to frontend. Each next() call on the synchronous
@@ -722,6 +814,11 @@ async def invoke_agent_stream(
                     guardrail_evt = structured.get("guardrail")
                     if isinstance(guardrail_evt, dict):
                         yield format_sse_event("guardrail", sanitize_guardrail_event(guardrail_evt))
+                        continue
+                    # A run limit ended the agent's loop (issue #97).
+                    limit_evt = sanitize_limit_reached(structured.get("limit_reached"))
+                    if limit_evt:
+                        yield format_sse_event("limit_reached", limit_evt)
                         continue
                     # Tool use event forwarded from the agent handler
                     tool_use = structured.get("tool_use")
@@ -776,6 +873,7 @@ async def invoke_agent_stream(
                             elicitation_response={"action": elicit_action, "content": elicit_content},
                             user_access_token=user_access_token,
                             guardrail=guardrail_override,
+                            run_limits=run_limits.to_dict() if run_limits else None,
                         )
 
                         def _next_elicit_resume():
@@ -798,6 +896,9 @@ async def invoke_agent_stream(
                                     rguard = rs.get("guardrail")
                                     if isinstance(rguard, dict):
                                         yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
+                                    rlimit = sanitize_limit_reached(rs.get("limit_reached"))
+                                    if rlimit:
+                                        yield format_sse_event("limit_reached", rlimit)
                                     rtool = rs.get("tool_use")
                                     if isinstance(rtool, dict) and rtool.get("name"):
                                         yield format_sse_event("tool_use", {"name": rtool["name"]})
@@ -868,6 +969,7 @@ async def invoke_agent_stream(
                                 interrupt_response=interrupt_response_payload,
                                 user_access_token=user_access_token,
                                 guardrail=guardrail_override,
+                                run_limits=run_limits.to_dict() if run_limits else None,
                             )
 
                             def _next_resume():
@@ -890,6 +992,9 @@ async def invoke_agent_stream(
                                         rguard = rs.get("guardrail")
                                         if isinstance(rguard, dict):
                                             yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
+                                        rlimit = sanitize_limit_reached(rs.get("limit_reached"))
+                                        if rlimit:
+                                            yield format_sse_event("limit_reached", rlimit)
                                         rtool = rs.get("tool_use")
                                         if isinstance(rtool, dict) and rtool.get("name"):
                                             yield format_sse_event("tool_use", {"name": rtool["name"]})
@@ -1097,6 +1202,9 @@ async def invoke_harness_agent_stream(
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
     guardrail_override: dict[str, str] | None = None,
+    run_limits: RunLimits | None = None,
+    run_limits_clamped: list[str] | None = None,
+    allowed_tools: list[str] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Invoke a harness-deployed agent and yield SSE events.
 
@@ -1262,6 +1370,7 @@ async def invoke_harness_agent_stream(
         harness_token_summary = _extract_token_summary(access_token, "user", token_source)
         if harness_token_summary:
             harness_start_data["user_token"] = harness_token_summary
+    _add_run_limits(harness_start_data, run_limits, run_limits_clamped, allowed_tools)
     yield format_sse_event("session_start", harness_start_data)
 
     if delegation_mode == "obo" and not user_access_token:
@@ -1301,6 +1410,7 @@ async def invoke_harness_agent_stream(
             litellm_api_base=agent_litellm_api_base,
             additional_params=harness_additional,
             guardrail_ref=harness_guardrail_ref,
+            **_harness_run_kwargs(run_limits, allowed_tools),
         )
 
         _sentinel = object()
@@ -1398,6 +1508,7 @@ async def invoke_harness_agent_stream(
                         access_token=access_token,
                         actor_id=actor_id,
                         user_access_token=user_access_token,
+                        **_harness_run_kwargs(run_limits, allowed_tools),
                     )
 
                     def _next_resume():
@@ -1415,6 +1526,9 @@ async def invoke_harness_agent_stream(
                         elif rchunk.get("type") == "structured":
                             rs = rchunk["content"]
                             if isinstance(rs, dict):
+                                rlimit = sanitize_limit_reached(rs.get("limit_reached"))
+                                if rlimit:
+                                    yield format_sse_event("limit_reached", rlimit)
                                 rtool = rs.get("tool_use")
                                 if isinstance(rtool, dict) and rtool.get("name"):
                                     yield format_sse_event("tool_use", {"name": rtool["name"]})
@@ -1433,6 +1547,9 @@ async def invoke_harness_agent_stream(
                     guardrail_evt = structured.get("guardrail")
                     if isinstance(guardrail_evt, dict):
                         yield format_sse_event("guardrail", sanitize_guardrail_event(guardrail_evt))
+                    limit_evt = sanitize_limit_reached(structured.get("limit_reached"))
+                    if limit_evt:
+                        yield format_sse_event("limit_reached", limit_evt)
                     tool_use = structured.get("tool_use")
                     if isinstance(tool_use, dict) and tool_use.get("name"):
                         yield format_sse_event("tool_use", {"name": tool_use["name"]})
@@ -1566,6 +1683,7 @@ async def invoke_agent_endpoint(
     guardrail_override = _validate_guardrail_selection(
         agent, request_body.guardrail_id, request_body.guardrail_version,
     )
+    run_limits, run_limits_clamped, run_allowed_tools = _resolve_run_settings(agent, request_body)
 
     # Record client invoke time before session creation
     client_invoke_time = time.time()
@@ -1876,6 +1994,9 @@ async def invoke_agent_endpoint(
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
             guardrail_override=guardrail_override,
+            run_limits=run_limits,
+            run_limits_clamped=run_limits_clamped,
+            allowed_tools=run_allowed_tools,
         )
     else:
         stream_gen = invoke_agent_stream(
@@ -1888,6 +2009,8 @@ async def invoke_agent_endpoint(
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
             guardrail_override=guardrail_override,
+            run_limits=run_limits,
+            run_limits_clamped=run_limits_clamped,
         )
 
     return StreamingResponse(

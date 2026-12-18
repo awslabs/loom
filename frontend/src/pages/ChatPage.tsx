@@ -22,6 +22,7 @@ import { listAuthorizerConfigs, checkAuthorizerLinkStatus, getAuthorizerLinkAuth
 import { Input } from "@/components/ui/input";
 import { groupModels } from "@/lib/models";
 import { GuardrailNotice } from "@/components/GuardrailControls";
+import { LimitReachedNotice } from "@/components/RunLimitNotice";
 import { guardrailRefKey, guardrailRefLabel, guardrailSummariesFromDetails, invokableGuardrails } from "@/lib/guardrails";
 import type { GuardrailRef, AgentResponse, SessionResponse, MemoryResponse, MemoryRecordItem, ModelOption, ConnectorInfo } from "@/api/types";
 
@@ -543,7 +544,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
         const capturedPending = pendingPromptRef.current;
         const capturedToolNames = toolNamesRef.current.length > 0 ? [...toolNamesRef.current] : undefined;
         const capturedHitlSegments = segmentsRef.current.filter(
-          s => s.type === "tool_use" || s.type === "approval_request" || s.type === "approval_resolved" || s.type === "elicitation_request" || s.type === "guardrail"
+          s => s.type === "tool_use" || s.type === "approval_request" || s.type === "approval_resolved" || s.type === "elicitation_request" || s.type === "guardrail" || s.type === "limit_reached"
         );
         getSession(selectedAgentId, sessionId)
           .then((session) => {
@@ -1571,6 +1572,8 @@ function StreamingBubble({
               blocks.push(<ElicitationRequestBubble key={`elicit-${i}`} data={seg.data} onRespond={onElicitationRespond} />);
             } else if (seg.type === "guardrail") {
               blocks.push(<GuardrailNotice key={`guardrail-${i}`} event={seg.data} />);
+            } else if (seg.type === "limit_reached") {
+              blocks.push(<LimitReachedNotice key={`limit-${i}`} event={seg.data} limits={seg.limits} />);
             } else {
               blocks.push(
                 <ReactMarkdown
@@ -1666,6 +1669,7 @@ function MessageBubble({
                 if (seg.type === "approval_request") return <ApprovalRequestBubble key={`h-approval-${i}`} data={seg.data} resolved />;
                 if (seg.type === "elicitation_request") return <ElicitationRequestBubble key={`h-elicit-${i}`} data={seg.data} resolved resolvedSummary={seg.resolvedSummary} />;
                 if (seg.type === "guardrail") return <GuardrailNotice key={`h-guardrail-${i}`} event={seg.data} />;
+                if (seg.type === "limit_reached") return <LimitReachedNotice key={`h-limit-${i}`} event={seg.data} limits={seg.limits} />;
                 return null;
               })}
             </div>

@@ -63,6 +63,8 @@ def create_harness(
     allowed_tools: list[str] | None = None,
     max_iterations: int | None = None,
     max_tokens: int | None = None,
+    timeout_seconds: int | None = None,
+    max_output_tokens: int | None = None,
     authorizer_config: dict[str, Any] | None = None,
     network_mode: str = "PUBLIC",
     vpc_subnet_ids: list[str] | None = None,
@@ -101,6 +103,12 @@ def create_harness(
 
     if max_iterations is not None:
         params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_output_tokens is not None:
+        # Harness-level maxTokens: output tokens across the whole invocation.
+        # The per-model-call cap is the model config's maxTokens (max_tokens).
+        params["maxTokens"] = max_output_tokens
     if authorizer_config:
         params["authorizerConfiguration"] = authorizer_config
 
@@ -158,6 +166,8 @@ def update_harness(
     allowed_tools: list[str] | None = None,
     max_iterations: int | None = None,
     max_tokens: int | None = None,
+    timeout_seconds: int | None = None,
+    max_output_tokens: int | None = None,
     authorizer_config: dict[str, Any] | None = None,
     network_mode: str | None = None,
     vpc_subnet_ids: list[str] | None = None,
@@ -192,6 +202,10 @@ def update_harness(
         params["allowedTools"] = ["*"]
     if max_iterations is not None:
         params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_output_tokens is not None:
+        params["maxTokens"] = max_output_tokens
     if authorizer_config is not None:
         params["authorizerConfiguration"] = {"optionalValue": authorizer_config}
 
@@ -406,6 +420,10 @@ def invoke_harness_stream(
     if usage_event is not None:
         yield usage_event
 
+    limit_event = _limit_event(stop_reason)
+    if limit_event is not None:
+        yield limit_event
+
     # When the stream stops for an inline tool_use, yield a special event
     # so the caller can handle the HITL loop (wait for user, then resume).
     if stop_reason == "tool_use" and current_tool_use_id:
@@ -424,6 +442,14 @@ def invoke_harness_stream(
                 "tool_input": tool_input,
             },
         }
+
+
+def _limit_event(stop_reason: str | None) -> dict[str, Any] | None:
+    """A limit_reached chunk when the harness stopped on a run limit (issue #97)."""
+    from app.services.run_limits import HARNESS_LIMIT_STOP_REASONS, limit_reached_event
+
+    limit = HARNESS_LIMIT_STOP_REASONS.get(stop_reason or "")
+    return limit_reached_event(limit, stop_reason or "") if limit else None
 
 
 class _StreamUsage:
@@ -481,8 +507,15 @@ def resume_harness_stream(
     access_token: str | None = None,
     actor_id: str | None = None,
     user_access_token: str | None = None,
+    allowed_tools: list[str] | None = None,
+    max_iterations: int | None = None,
+    timeout_seconds: int | None = None,
+    max_tokens: int | None = None,
 ) -> Generator[dict[str, Any], None, None]:
     """Re-invoke a harness with a toolResult to resume after an inline function call.
+
+    ``allowed_tools`` and the limits are the same per-run overrides as on
+    invoke_harness_stream; they apply per call, so each resume re-sends them.
 
     Sends the assistant toolUse turn followed by the user toolResult turn so the
     Converse API sees a matching pair.
@@ -541,6 +574,14 @@ def resume_harness_stream(
 
     if tools:
         params["tools"] = tools
+    if allowed_tools:
+        params["allowedTools"] = allowed_tools
+    if max_iterations is not None:
+        params["maxIterations"] = max_iterations
+    if timeout_seconds is not None:
+        params["timeoutSeconds"] = timeout_seconds
+    if max_tokens is not None:
+        params["maxTokens"] = max_tokens
     if actor_id:
         params["actorId"] = actor_id
 
@@ -601,6 +642,10 @@ def resume_harness_stream(
     usage_event = stream_usage.event()
     if usage_event is not None:
         yield usage_event
+
+    limit_event = _limit_event(stop_reason_r)
+    if limit_event is not None:
+        yield limit_event
 
     if stop_reason_r == "tool_use" and current_tool_use_id_r:
         tool_input_str = "".join(current_tool_input_chunks_r)

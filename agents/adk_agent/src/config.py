@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.integrations.run_limits import RunLimitsConfig, parse_run_limits
+
 
 @dataclass
 class AuthConfig:
@@ -160,6 +162,8 @@ class AgentConfig:
     integrations: IntegrationsConfig = field(default_factory=IntegrationsConfig)
     guardrail: Optional[GuardrailConfig] = None
     prompt_cache: Optional[PromptCacheConfig] = None
+    # Owner ceilings for each invocation (issue #97); None means no ceilings.
+    run_limits: Optional[RunLimitsConfig] = None
 
 
 _GUARDRAIL_MODES = ("enforce", "monitor")
@@ -307,6 +311,7 @@ def _parse_config(data: dict) -> AgentConfig:
         integrations=_parse_integrations(data.get("integrations")),
         guardrail=_parse_guardrail(data.get("guardrail")),
         prompt_cache=_parse_prompt_cache(data.get("prompt_cache")),
+        run_limits=parse_run_limits(data.get("run_limits")),
     )
 
 

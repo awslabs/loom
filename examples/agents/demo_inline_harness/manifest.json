@@ -15,6 +15,10 @@
   "max_tokens": 16384,
   "human_confirmation": true,
   "confirmation_policy": "Ask the user to confirm before performing any destructive, irreversible, or high-impact action. Always call this tool before deleting data, modifying production resources, or executing financial transactions.",
+  "run_limits": {
+    "max_iterations": 25,
+    "timeout_seconds": 600
+  },
   "mcp_servers": [
     "utilities"
   ]

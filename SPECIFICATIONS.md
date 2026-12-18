@@ -271,6 +271,7 @@ Agents support runtime model selection, allowing users to choose from a set of a
 - Credential-based invocation: select a credential from an authorizer config to generate an OAuth token at invoke time.
 - Token indicator on invoke responses (`has_token`, `token_source` in SSE session_start).
 - Configurable session defaults via `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` and `LOOM_SESSION_MAX_LIFETIME_SECONDS` environment variables, exposed via `/api/agents/defaults`.
+- Per-run limits (issue #97): owner ceilings for iterations, timeout and output tokens on every agent, which a caller can only lower per invocation, plus `allowed_tools` for managed agents. Defaults come from `LOOM_DEFAULT_MAX_ITERATIONS`, `LOOM_DEFAULT_TIMEOUT_SECONDS` and `LOOM_DEFAULT_MAX_OUTPUT_TOKENS`. See `backend/SPECIFICATIONS.md`.
 
 ### Phase 4 — AgentCore Memory Resources *(Complete)*
 - Backend API for creating, managing, and deleting AgentCore Memory resources.

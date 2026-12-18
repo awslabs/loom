@@ -241,6 +241,9 @@ ecs.deploy:
 			$(if $(P_GUARDRAIL_VERSION),pGuardrailVersion=$(P_GUARDRAIL_VERSION)) \
 			$(if $(P_GUARDRAIL_MODE),pGuardrailMode=$(P_GUARDRAIL_MODE)) \
 			$(if $(P_GUARDRAIL_LOCKED),pGuardrailLocked=$(P_GUARDRAIL_LOCKED)) \
+			$(if $(P_RUN_LIMIT_MAX_ITERATIONS),pDefaultMaxIterations=$(P_RUN_LIMIT_MAX_ITERATIONS)) \
+			$(if $(P_RUN_LIMIT_TIMEOUT_SECONDS),pDefaultTimeoutSeconds=$(P_RUN_LIMIT_TIMEOUT_SECONDS)) \
+			$(if $(P_RUN_LIMIT_MAX_OUTPUT_TOKENS),pDefaultMaxOutputTokens=$(P_RUN_LIMIT_MAX_OUTPUT_TOKENS)) \
 			$(if $(P_LITELLM_PROXY_BASE_URL),pLitellmProxyBaseUrl=$(P_LITELLM_PROXY_BASE_URL)) \
 			$(if $(P_LITELLM_DISCOVERY_BASE_URL),pLitellmDiscoveryBaseUrl=$(P_LITELLM_DISCOVERY_BASE_URL)) \
 			$(if $(P_LITELLM_PROXY_API_KEY_SECRET_ARN),pLitellmProxyApiKeySecretArn=$(P_LITELLM_PROXY_API_KEY_SECRET_ARN)) \

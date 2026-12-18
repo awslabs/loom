@@ -814,6 +814,13 @@ The invoke panel's credential dropdown includes a "Manual token" sentinel value.
   - **SessionDetailPage:** session totals use the full breakdown and add "Model calls". Each turn shows its breakdown.
   - **CostDashboardPage:** the Model tokens cell adds the cache read and write totals (`total_cache_read_input_tokens`, `total_cache_write_input_tokens`, also on `AgentResponse.cost_summary`).
 - **Prompt caching toggle (issue #94):** the registration form's Tools step shows a "Prompt caching" toggle with a 5-minute or 1-hour TTL. It appears only for custom agents on the `bedrock` provider and sends `prompt_cache: {enabled, ttl}`. The same block goes into the manifest, and an edit or import prefills it.
+- **Run limits (issue #97):** the Tools step has a "Run limits" section for both agent types: max iterations, timeout (seconds) and max output tokens.
+  - Blank inputs show the default from `GET /api/agents/defaults` (`run_limits`) as the placeholder and aren't sent.
+  - Filled values go out as `run_limits`. `lib/runLimits.ts` validates them against the backend's bounds, and an invalid value blocks the step.
+  - Managed agents also get an "Allowed tools" field (comma-separated `@builtin`, `@<server>`, `@<server>/<tool>` or tool names; blank = all tools), sent as `allowed_tools`. The managed-parameters "Max Iterations" field moved here, and "Max tokens per model call" stays where it was.
+  - The review step shows a Run limits row. The manifest carries `run_limits` and `allowed_tools`, and an edit or import prefills both. The older manifest `max_iterations` is still read. The automatic `user_confirmation` entry isn't shown in the editable list.
+  - The agent detail page shows "Run limits" (from `AgentResponse.run_limits`) and, for managed agents, "Tools" (`allowed_tools`, or "all allowed").
+  - A `limit_reached` SSE event becomes a `limit_reached` stream segment, rendered as `LimitReachedNotice` (`components/RunLimitNotice.tsx`) in InvokePanel and ChatPage, live and in history. The notice includes the limit's value from `session_start.run_limits`.
 - **AgentCard**: cost rendered as the card's hero metric (see [AgentCard](#agentcard), issue #37) rather than a small badge; shown only when `total_estimated_cost > 0`.
 - **Agent table view**: Includes an Estimated Cost column (12%) showing the agent's total estimated cost from `cost_summary.total_cost`. Formatted as `~N.NNNNNN` for costs below $0.01 or `~N.NNNN` otherwise. Shows `—` (U+2014) when no cost data is available.
 - **Memory table view**: Includes an Estimated Cost column (12%) showing `cost_summary.total_memory_estimated_cost`. Same formatting as agent cost column.

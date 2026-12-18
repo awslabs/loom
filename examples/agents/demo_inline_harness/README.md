@@ -7,7 +7,7 @@ A managed agent: AgentCore runs the agent loop (the harness), so there's no agen
 - The `loom-authorizer-entraid` authorizer and the `utilities` MCP server.
 - The `loom-role-demo` role and the `demo` tag profile.
 
-Managed agents also take `max_tokens` and `max_iterations` from the manifest. `a2a_agents` applies to custom agents only.
+Managed agents also take `max_tokens` (per model call) and `allowed_tools` from the manifest. `run_limits` (`max_iterations`, `timeout_seconds`, `max_output_tokens`) applies to both agent types; blank values use Loom's defaults, and a caller can only lower them per invocation. The older `max_iterations` key still works. `a2a_agents` applies to custom agents only.
 
 ## Try
 

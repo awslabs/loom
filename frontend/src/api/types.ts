@@ -45,6 +45,8 @@ export interface AgentResponse {
   mcp_names: string[];
   a2a_names: string[];
   harness_id: string | null;
+  /** False when the agent doesn't report token usage, so usage limits skip it. */
+  usage_tracked?: boolean;
   registry_record_id: string | null;
   registry_status: string | null;
   code_interpreter_id?: string | null;
@@ -781,6 +783,7 @@ export interface SSESessionStart {
   run_limits_clamped?: RunLimitName[];
   /** Managed agents: the allowed tools this run was sent with. */
   allowed_tools?: string[];
+  usage_warnings?: string[];
 }
 
 /** A run limit ended the agent's loop before it finished (issue #97). */
@@ -872,6 +875,22 @@ export interface ApprovalPolicy {
   agent_scope: Record<string, unknown>;
   approval_cache_ttl: number;
   enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface UsageLimit {
+  id: number;
+  name: string;
+  scope: { type: "user"; username: string } | { type: "group"; group: string };
+  target: { type: "all" } | { type: "model"; model_id: string } | { type: "family"; family: string };
+  measure: "tokens" | "budget";
+  threshold: number;
+  window: "daily" | "weekly" | "monthly" | "rolling";
+  enforcement: "warn" | "block";
+  enabled: boolean;
+  /** Measured usage in the current window, computed when the limit is read. */
+  current_usage: number;
   created_at: string | null;
   updated_at: string | null;
 }

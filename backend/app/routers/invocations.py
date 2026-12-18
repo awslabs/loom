@@ -72,6 +72,8 @@ from app.services.token_usage import (
     usage_event_fields,
 )
 from app.services.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
+from app.services.usage_limits import check_agent_usage_limits
+from app.services.model_catalog import get_model_family
 from app.routers.agents import derive_log_group
 
 
@@ -672,6 +674,7 @@ async def invoke_agent_stream(
     supports_elicitation: bool = False,
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
+    usage_warnings: list[str] | None = None,
     guardrail_override: dict[str, str] | None = None,
     run_limits: RunLimits | None = None,
     run_limits_clamped: list[str] | None = None,
@@ -705,6 +708,7 @@ async def invoke_agent_stream(
         logger.info("Runtime model override: %s (default: %s)", runtime_model_id, agent_model_id)
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     runtime_id = agent.runtime_id
     qualifier = session.qualifier
@@ -726,6 +730,8 @@ async def invoke_agent_stream(
     }
     if token_source:
         session_start_data["token_source"] = token_source
+    if usage_warnings:
+        session_start_data["usage_warnings"] = usage_warnings
     if access_token:
         session_start_data["has_token"] = True
         token_summary = _extract_token_summary(access_token, "user", token_source)
@@ -1201,6 +1207,7 @@ async def invoke_harness_agent_stream(
     dynamic_tools: list[dict[str, Any]] | None = None,
     user_access_token: str | None = None,
     delegation_mode: str = "m2m",
+    usage_warnings: list[str] | None = None,
     guardrail_override: dict[str, str] | None = None,
     run_limits: RunLimits | None = None,
     run_limits_clamped: list[str] | None = None,
@@ -1234,6 +1241,7 @@ async def invoke_harness_agent_stream(
     if runtime_model_id:
         agent_model_id = runtime_model_id
     invocation.model_id = agent_model_id
+    invocation.model_family = get_model_family(agent_model_id) if agent_model_id else None
 
     # Guardrails (issue #17): an InvokeHarness `model` override replaces the
     # harness's whole model config for this call, so whenever Loom sends one
@@ -1371,6 +1379,8 @@ async def invoke_harness_agent_stream(
         if harness_token_summary:
             harness_start_data["user_token"] = harness_token_summary
     _add_run_limits(harness_start_data, run_limits, run_limits_clamped, allowed_tools)
+    if usage_warnings:
+        harness_start_data["usage_warnings"] = usage_warnings
     yield format_sse_event("session_start", harness_start_data)
 
     if delegation_mode == "obo" and not user_access_token:
@@ -1685,6 +1695,15 @@ async def invoke_agent_endpoint(
     )
     run_limits, run_limits_clamped, run_allowed_tools = _resolve_run_settings(agent, request_body)
 
+    # Pre-flight usage-limit check. Runs before creating or reusing a session,
+    # so a blocked request leaves no empty/orphaned session row behind.
+    decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], runtime_model_id)
+    if decision.enforcement == "block":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=decision.block_message(),
+        )
+
     # Record client invoke time before session creation
     client_invoke_time = time.time()
 
@@ -1720,6 +1739,7 @@ async def invoke_agent_endpoint(
             status="pending",
             created_at=datetime.utcnow(),
             user_id=user.username,
+            groups=json.dumps(user.groups or []),
         )
         db.add(session)
         db.commit()
@@ -1993,6 +2013,7 @@ async def invoke_agent_endpoint(
             dynamic_harness_tools,
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
+            usage_warnings=decision.warnings,
             guardrail_override=guardrail_override,
             run_limits=run_limits,
             run_limits_clamped=run_limits_clamped,
@@ -2008,6 +2029,7 @@ async def invoke_agent_endpoint(
             supports_elicitation=has_elicitation_connector,
             user_access_token=user_access_token,
             delegation_mode=delegation_mode,
+            usage_warnings=decision.warnings,
             guardrail_override=guardrail_override,
             run_limits=run_limits,
             run_limits_clamped=run_limits_clamped,
@@ -2166,6 +2188,17 @@ async def invoke_agent_websocket(
             # resolution chain (manual token / credential ID / linked user).
             access_token = data.get("bearer_token")
 
+            # Pre-flight usage-limit check, as on the HTTP route.
+            ws_decision = check_agent_usage_limits(
+                db, agent, user.username, user.groups or [], data.get("model_id") or None,
+            )
+            if ws_decision.enforcement == "block":
+                # Close rather than wait for another prompt: the limit won't
+                # clear by resending.
+                await websocket.send_json({"type": "error", "content": ws_decision.block_message()})
+                await websocket.close(code=1008)
+                return
+
             try:
                 ws_guardrail = _validate_guardrail_selection(
                     agent, data.get("guardrail_id"), data.get("guardrail_version"),
@@ -2186,7 +2219,10 @@ async def invoke_agent_websocket(
                 data = await websocket.receive_json()
                 continue
 
-            await websocket.send_json({"type": "session_start", "session_id": session_id})
+            session_start_msg: dict[str, Any] = {"type": "session_start", "session_id": session_id}
+            if ws_decision.warnings:
+                session_start_msg["usage_warnings"] = ws_decision.warnings
+            await websocket.send_json(session_start_msg)
 
             gen = invoke_agent_ws(
                 arn=agent.arn,

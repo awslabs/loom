@@ -20,6 +20,9 @@ class Invocation(Base):
     # Model that served this call: the runtime override if one was picked,
     # else the agent's default at invoke time (kept per turn for history).
     model_id = Column(String, nullable=True)
+    # Coarse family of model_id (e.g. "anthropic", "openai"), for usage
+    # limits that target a family rather than one model.
+    model_family = Column(String, nullable=True)
     # Timing measurements (Unix timestamps in seconds)
     client_invoke_time = Column(Float, nullable=True)
     client_done_time = Column(Float, nullable=True)
@@ -86,6 +89,7 @@ class Invocation(Base):
             "invocation_id": self.invocation_id,
             "request_id": self.request_id,
             "model_id": self.model_id,
+            "model_family": self.model_family,
             "client_invoke_time": self.client_invoke_time,
             "client_done_time": self.client_done_time,
             "agent_start_time": self.agent_start_time,

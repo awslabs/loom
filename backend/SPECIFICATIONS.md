@@ -434,6 +434,7 @@ A persona with no access rule for a given MCP server has no access (deny by defa
 | `qualifier` | TEXT NOT NULL | Endpoint qualifier used (e.g., `DEFAULT`) |
 | `status` | TEXT NOT NULL | `pending`, `streaming`, `complete`, `error` |
 | `created_at` | DATETIME NOT NULL | Session creation timestamp |
+| `groups` | TEXT | JSON list snapshot of the user's groups at invoke time (used for group-scoped usage limits) |
 
 ### `invocations` table
 
@@ -467,10 +468,13 @@ Each session contains one or more invocations. Timing measurements and latency d
 | `memory_estimated_cost` | REAL | Memory feature estimated cost |
 | `stm_cost` | REAL | Short-term memory cost |
 | `ltm_cost` | REAL | Long-term memory cost |
+| `model_id` | TEXT | Resolved model used for this invocation (runtime override, or the agent's configured default) |
+| `model_family` | TEXT | Resolved model family (e.g. `anthropic`, `openai`) for fast SQL limit grouping |
 | `cost_source` | TEXT | "estimated" (from invoke duration) or "usage_logs" (from CloudWatch) |
 | `status` | TEXT NOT NULL | `pending`, `streaming`, `complete`, `error` |
 | `error_message` | TEXT | Caller-safe error detail if status is `error` (see the SSE `error` event) |
 | `created_at` | DATETIME NOT NULL | Invocation creation timestamp |
+
 
 **Computed fields (not stored in the database):**
 - `active_session_count` — returned on agent responses. Counts sessions with at least one invocation whose last activity is within `LOOM_SESSION_IDLE_TIMEOUT_SECONDS` of the current time.
@@ -1229,7 +1233,21 @@ AgentCore Harness API wrapper for managed agent deployments. `region` is a requi
 - `resume_harness_stream(harness_arn, session_id, tool_result, region, ..., user_access_token) -> Generator[dict]` — re-invokes a harness with a `toolResult` to resume after an inline function call. Supports the same `user_access_token` header injection for OBO flows.
 - `_build_model_config(provider, model_id, max_tokens=None, litellm_api_key_arn=None, litellm_api_base=None) -> dict` — internal helper selecting the `model` payload shape for `CreateHarness`/`UpdateHarness`/`InvokeHarness` based on `provider`.
 
-AgentCore Harness only reaches models via the `bedrock-runtime` endpoint. `app.routers.agents._deploy_harness()` and `redeploy_harness_agent()` call `bedrock_invocation.assert_model_supports_endpoint(model_id, SUPPORTED_MODELS, BEDROCK_RUNTIME)` before `create_harness`/`update_harness` and reject `bedrock-mantle`-only models (e.g. Gemma 4) with a 400 rather than letting `CreateHarness`/`UpdateHarness` fail opaquely (#64 R1). Models missing from the curated catalog (dynamically-discovered LiteLLM/live-Bedrock models) are not validated — nothing to check against.
+
+### `services/usage_limits.py`
+
+Core evaluation logic for usage limits, called as a pre-flight check across all agent invoke paths (HTTP invoke, WebSocket invoke, and evaluation runs):
+
+- `check_agent_usage_limits(db, agent, username, groups, runtime_model_id) -> UsageDecision` — the entry point the invoke paths call. Returns an empty decision when the agent doesn't report its usage (`Agent.usage_tracked` is false), since limits don't apply to it; otherwise resolves the model (runtime override, else `agent.get_default_model_id()`) and calls `check_usage_limits()`.
+- `check_usage_limits(db, username, groups, model_id) -> UsageDecision` — finds every enabled `UsageLimit` whose scope (user or group) and target (all/model/family) match the request, and returns the single most-restrictive decision among those actually exceeded. Precedence is block > warn; limits that are enabled but not yet exceeded are ignored. `UsageDecision.block_message()` is the error text every path shows.
+- Enforcement is necessarily based on already-completed usage, not the current request's own (not-yet-known) token/cost count — there's no way to meter or interrupt a request mid-stream.
+- `current_usage(db, limit, now=None)` sums the limit's measure live in SQL (`func.sum()`) on every check. Loom writes each invocation's measured tokens and cost when it finishes, so there is no cache and no background job.
+- Only measured usage counts: invocations whose `usage_source` is `estimated` or unset are left out of every sum. `partially_estimated` rows count.
+- "tokens" sums `input_tokens + output_tokens + cache_read_input_tokens + cache_write_input_tokens`. `input_tokens` is uncached input only (issue #94), so cached tokens are added on top.
+- Group matching compares the group, JSON-encoded the same way `InvocationSession.groups` is stored, as a whole list element (quotes included), with LIKE's `\`, `_` and `%` escaped. So non-ASCII names match, and `eng` never matches `eng-contractors`. Portable across SQLite and Postgres.
+- "budget" measure sums `estimated_cost + compute_cost + memory_estimated_cost` — the three cost components actually charged. `idle_*` costs are excluded (per their own column comments, they're an unmeasurable upper bound, not a real charge). `compute_cost` is used directly rather than the live-recomputed `compute_cpu_cost + compute_memory_cost` the cost dashboard prefers for display, since a usage limit should reflect the cost actually incurred at invoke time, not a value that could shift under a later pricing change.
+- Model family grouping (`get_model_family()` in `model_catalog.py`) classifies models into coarse families; `model_family` is written alongside `model_id` on each `Invocation`, allowing SQL-level target filtering.
+- `threshold_error()` validates a threshold: finite, greater than 0, at most `MAX_THRESHOLD` (10^12).
 
 ### `services/bedrock_invocation.py`
 
@@ -1251,6 +1269,7 @@ Regenerates `etc/models.json` from the curated `etc/bedrock_model_catalog.json` 
 - `refresh_models_json(catalog_path, output_path, lookback_months=6, region="us-east-1", skip_live_check=False, reference_date=None, dry_run=False) -> dict` — does the filtering; returns `{"included", "excluded_stale", "excluded_incomplete", "excluded_unavailable", "cutoff"}` (each a list of `model_id`s except `cutoff`, an ISO date string).
 - `reload_supported_models()` — re-reads `etc/models.json` and pushes it into `app.routers.agents.SUPPORTED_MODELS`, since that module-level list is otherwise only loaded once at import.
 - Used by `scripts/refresh_models_json.py` (CLI — run via `make refresh-models` at each major release; accepts `LOOKBACK_MONTHS`/`REGION` env overrides) and `POST /api/settings/models/refresh` (on-demand admin trigger, reads the `models_json_lookback_months` site setting unless overridden in the request body).
+
 
 ### `services/credential.py`
 
@@ -2166,9 +2185,54 @@ Deploying and exercising this feature end-to-end also surfaced (and required fix
 - **Live Bedrock discovery:** `bedrock:ListFoundationModels`/`ListInferenceProfiles` (list-only), used by `model_catalog.py`'s live Bedrock availability/catalog fetch.
 - A dedicated `LogsKmsKey` (customer-managed, rotation enabled) now encrypts the backend's own ECS CloudWatch log group.
 
----
 
-## 17. Bedrock Guardrails (issue #17)
+## 17. Usage Limits
+
+Admins can cap token usage or spend per user or group, scoped to all models, a specific model, or a model family, over a daily/weekly/monthly/rolling window, with a configurable action (warn/block) when exceeded.
+
+### 17.1 UsageLimit Model
+
+Stored in `usage_limits` table, following the same scope/target JSON pattern as `approval_policies`:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `name` | TEXT UNIQUE NOT NULL | Display name. Can't be changed after creation; delete the limit and create a new one. |
+| `scope` | TEXT NOT NULL | JSON: `{"type": "user", "username": ...}` or `{"type": "group", "group": ...}`. No default — unlike `target`, who a limit applies to must always be explicit. |
+| `target` | TEXT | JSON: `{"type": "all"}` (default) \| `{"type": "model", "model_id": ...}` \| `{"type": "family", "family": ...}` |
+| `measure` | TEXT NOT NULL | `tokens` or `budget` |
+| `threshold` | REAL NOT NULL | Limit value for the chosen measure: finite, greater than 0, at most 10^12 |
+| `window` | TEXT NOT NULL | `daily` / `weekly` / `monthly` (calendar-aligned reset) or `rolling` (trailing 24h) |
+| `enforcement` | TEXT NOT NULL | `warn` / `block` |
+| `enabled` | BOOLEAN NOT NULL | |
+
+CRUD via `/api/settings/usage-limits`, gated behind `security:read`/`security:write`. Every response includes `current_usage`, the limit's measured usage in its current window, computed when read. Unlike `approval_policies`, scope and target contents are validated server-side (not just that they parse as JSON) — a malformed scope here risks a limit silently applying to the wrong people rather than just matching nothing. Names are trimmed and capped at 128 characters; scope and target values must be non-blank strings. `PUT` returns 400 if `name` differs from the stored name (sending the same name back is fine).
+
+### 17.2 Enforcement Flow
+
+All invoke paths (HTTP invoke, WebSocket invoke at `/{agent_id}/ws`, and test-case evaluation runs) call `check_agent_usage_limits()` as a pre-flight check **before** session creation or dispatch:
+
+1. `block` — raises HTTP `429` (or sends a WebSocket error frame and closes with code 1008; or marks the evaluation run as `ERROR`), leaving no orphaned `InvocationSession` row.
+2. `warn` — proceeds normally; the triggered limit's message is attached to the `session_start` SSE event (standard and harness paths) or the single WebSocket `session_start` frame as `usage_warnings`.
+
+Precedence among multiple matching, exceeded limits is most-restrictive-wins: block beats warn.
+
+Group-scoped limits snapshot the user's groups (`UserInfo.groups`) onto `InvocationSession.groups` when the session is created, for internal aggregation. To prevent sensitive group exposure, `InvocationSession.groups` is omitted from `to_dict()` and never returned in API responses.
+
+### 17.3 Agents Without Usage Tracking
+
+`Agent.usage_tracked` (also on `AgentResponse`) is true for managed agents (`source="harness"`) and for agents Loom deploys from its Strands or ADK templates (`source="deploy"`), which report their own token usage (issue #94). Registered agents run code Loom didn't build, so Loom only estimates their tokens from the prompt and response. Usage limits don't apply to those agents (no check, no block, no warning), and estimated usage isn't counted toward anyone's limits. The catalog marks them "Usage not tracked".
+
+Known limitations:
+- The rule is by agent type. A Loom-deployed agent built before issue #94 doesn't report usage either; its invocations are recorded as estimated and so aren't counted.
+- The WebSocket invoke path doesn't record `Invocation` rows, so usage over WebSocket is checked against limits but never counted toward them.
+
+### 17.4 Design Considerations & Identity Scope
+
+- **Shared Group Budget:** Group-scoped limits represent a shared collective pool for all users in that group (e.g. departmental or team budget ceiling). When any user in the group consumes usage, it counts toward the group limit, and exceeding the limit triggers the configured action (warn or block) for all members of that group.
+- **User Identity Keying:** User-scoped limits match on `username`, which aligns with `InvocationSession.user_id`, session ownership checks, memory partitioning, and audit logging throughout Loom. External federated IdP identity normalization to `sub` is deferred to a platform-wide identity refactoring PR so as not to break session ownership and audit consistency.
+- **No background jobs:** usage is summed live per check. If that ever gets slow, the scalable fix is a per-limit counter updated when an invocation's usage is written, not a poller.
+
+## 18. Bedrock Guardrails (issue #17)
 
 ### Overview
 

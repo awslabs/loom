@@ -272,6 +272,8 @@ class AgentResponse(BaseModel):
     base_url: str | None = None
     deployed_at: str | None = None
     harness_id: str | None = None
+    # False when the agent doesn't report token usage, so usage limits skip it.
+    usage_tracked: bool = False
     registry_record_id: str | None = None
     registry_status: str | None = None
     registered_at: str | None

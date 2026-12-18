@@ -873,7 +873,10 @@ def _prompt_cache_block_or_422(request: AgentCreateRequest, source: str, provide
 
     Caching is placed by the agent runtimes' Bedrock model clients (Strands
     ``CacheConfig``, LiteLLM cache points for ADK), so it is refused for
-    managed agents and other providers rather than silently doing nothing.
+    other providers rather than silently doing nothing. Managed agents need
+    no setting: the AgentCore harness caches the system prompt, tools and
+    conversation on every model call by itself (verified live, issue #94),
+    and its API has no caching control to pass a TTL to.
     """
     selection = request.prompt_cache
     if selection is None or not selection.enabled:
@@ -881,7 +884,10 @@ def _prompt_cache_block_or_422(request: AgentCreateRequest, source: str, provide
     if source != "deploy":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Prompt caching is only available for custom agents",
+            detail=(
+                "Managed agents cache prompts automatically (AgentCore caches the system prompt, "
+                "tools and conversation), so there is no prompt_cache setting to turn on"
+            ),
         )
     if (provider or "bedrock").lower() != "bedrock":
         raise HTTPException(

@@ -44,6 +44,15 @@ class TestPromptCacheBlock(unittest.TestCase):
             _request(enabled=True, ttl="30m")
 
 
+class TestManagedAgentsCacheAutomatically(unittest.TestCase):
+    def test_refusal_says_caching_is_automatic(self) -> None:
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as ctx:
+            _prompt_cache_block_or_422(_request(enabled=True), "harness", "bedrock")
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertIn("automatically", ctx.exception.detail)
+
+
 class TestPromptCacheFromConfig(unittest.TestCase):
     def test_reads_enabled_block(self) -> None:
         config = json.dumps({"model_id": "m", "prompt_cache": {"enabled": True, "ttl": "1h"}})

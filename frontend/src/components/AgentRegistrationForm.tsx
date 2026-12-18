@@ -616,6 +616,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const guardrailAvail = guardrailAvailability(deploymentType, selectedProvider);
   // Prompt caching is placed by the custom agents' Bedrock model clients (issue #94).
   const promptCacheAvailable = deploymentType === "custom" && selectedProvider === "bedrock";
+  // Managed agents on Bedrock: the AgentCore harness caches by itself (issue #94).
+  const promptCacheAutomatic = deploymentType === "managed" && selectedProvider === "bedrock";
   const promptCacheRequest = promptCacheAvailable && promptCacheEnabled
     ? { enabled: true, ttl: promptCacheTtl }
     : null;
@@ -2035,6 +2037,18 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 </section>
               )}
 
+              {promptCacheAutomatic && (
+                <section className="rounded-md border px-3 py-2.5">
+                  <div className="flex items-center gap-3">
+                    <span className="space-y-0.5">
+                      <span className="block text-sm font-medium">Prompt caching</span>
+                      <span className="block text-[11.5px] text-muted-foreground">AgentCore caches the system prompt, tools and conversation for managed agents, so repeat model calls read them at the cache price. There&apos;s nothing to turn on.</span>
+                    </span>
+                    <span className="ml-auto shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">automatic</span>
+                  </div>
+                </section>
+              )}
+
               <section className="rounded-md border px-3 py-2.5 space-y-2.5">
                 <span className="space-y-0.5">
                   <span className="block text-sm font-medium">Run limits</span>
@@ -2282,6 +2296,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           {" · "}{totalConnectedTools > 0 ? `${totalConnectedTools} tool${totalConnectedTools === 1 ? "" : "s"}` : "no tools"}
                           {" · "}CI {codeInterpreterEnabled ? "on" : "off"}
                           {promptCacheAvailable && <>{" · "}cache {promptCacheRequest ? promptCacheRequest.ttl : "off"}</>}
+                          {promptCacheAutomatic && <>{" · "}cache auto</>}
                         </div>
                         <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>

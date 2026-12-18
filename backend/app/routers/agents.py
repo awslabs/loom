@@ -53,7 +53,6 @@ from app.services.deployment import (
     get_runtime,
     get_runtime_endpoint,
     MAX_ENV_VARS_TOTAL_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES,
     update_runtime,
 )
 from app.services.iam import (
@@ -887,33 +886,6 @@ def _get_attached_skill_prompt_text(agent_id: int, db: Session) -> str:
     return _SKILLS_HEADING + "\n\n" + "\n\n---\n\n".join(sections)
 
 
-def _validate_system_prompt_size(request: AgentCreateRequest) -> None:
-    """Fail fast, before any AWS work, if the user-authored system prompt
-    alone is big enough to risk blowing CreateAgentRuntime/UpdateAgentRuntime's
-    V2 environmentVariables payload cap — see MAX_SYSTEM_PROMPT_BYTES.
-
-    Deliberately checks only agent_description/behavioral_guidelines/
-    output_expectations (what the deploy form's prompt field controls), not
-    the final system_prompt after skill content is folded in — a large
-    attached skill is expected and already handled by baking the config into
-    the artifact, not by blocking the deploy.
-    """
-    total = (
-        len(_strip_generated_prompt_parts(request.agent_description or "").encode("utf-8"))
-        + len((request.behavioral_guidelines or "").encode("utf-8"))
-        + len((request.output_expectations or "").encode("utf-8"))
-    )
-    if total > MAX_SYSTEM_PROMPT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"System prompt is too large ({total} bytes, limit {MAX_SYSTEM_PROMPT_BYTES}). "
-                "AgentCore Runtime V2 caps the total environmentVariables payload at 1536 bytes, "
-                "and the prompt shares that budget with fixed config and integrations. Shorten it and try again."
-            ),
-        )
-
-
 _CODE_INTERPRETER_PROMPT = (
     "You have a sandboxed code interpreter available. Run code via "
     "the `shell` tool (e.g. write a script and run `python3 script.py`) "
@@ -1324,7 +1296,6 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
     heavy work (credential providers, IAM role, artifact build, runtime creation)
     as a background task so the API returns immediately.
     """
-    _validate_system_prompt_size(request)
     if not request.name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1964,10 +1935,9 @@ def _deploy_agent_background(
         }
         # env_vars (above) is persisted to ConfigEntry as Loom's own record of
         # this agent's config — runtime_env_vars is what actually goes to
-        # CreateAgentRuntime, which (on V2, the default platform version) caps
-        # the *total* environmentVariables payload at 1536 bytes; swap the
-        # inline JSON for a baked-artifact file path when it's too large
-        # (see _config_json_env_var).
+        # CreateAgentRuntime, which caps the *total* environmentVariables
+        # payload at 4000 bytes; swap the inline JSON for a baked-artifact
+        # file path when it's too large (see _config_json_env_var).
         runtime_env_vars = {k: v for k, v in env_vars.items() if k != "AGENT_CONFIG_JSON"}
         runtime_env_vars.update(_config_json_env_var(config_json, runtime_env_vars, artifact_bucket, artifact_key, region))
 
@@ -4198,7 +4168,6 @@ def redeploy_deploy_agent(
     Rebuilds the artifact and calls update_agent_runtime in-place so the
     existing runtime ID and ARN are preserved.
     """
-    _validate_system_prompt_size(request)
     agent = get_agent_or_404(agent_id, db, user)
 
     if agent.source != "deploy":

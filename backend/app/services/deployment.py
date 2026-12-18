@@ -221,35 +221,23 @@ def build_agent_artifact(region: str, agent_framework: str = "strands") -> tuple
 # separate caps that both matter here:
 #   - Per-value: 5000 characters (the API shape's declared max; applies to
 #     any platform version).
-#   - Total payload: AgentCore Runtime V2 enforces a much smaller aggregate
-#     cap across every key+value combined — confirmed from a live error:
-#     "The environment variable payload is 2835 bytes, exceeding the
-#     1536-byte maximum supported for V2 agents." V2 is the default platform
-#     version for every agent now (see platformVersion="V2" in create_runtime/
-#     update_runtime below), so the 1536-byte total is the binding constraint
-#     in practice — AGENT_CONFIG_JSON (system_prompt + integrations) blows
-#     past it on almost any real system prompt, let alone one with an
-#     attached skill folded in. Leave headroom below the documented limit.
-MAX_ENV_VARS_TOTAL_BYTES = 1200
+#   - Total payload: 4000 bytes across every key and value combined, for
+#     direct-code and container runtimes on either platform version. A live
+#     call confirmed it (issue #139): "Environment variables exceed the
+#     maximum size of 4000 bytes. Current size: 5014 bytes." AWS counts the
+#     way env_vars_total_bytes() does. V2 was 1536 bytes for direct code
+#     before AWS raised it.
+# AGENT_CONFIG_JSON (system prompt + integrations) goes inline only if the
+# total fits under this limit, with 10% headroom; otherwise it's baked into
+# the artifact as agent_config.json (bake_config_into_artifact). So the
+# system prompt itself needs no size limit.
+MAX_ENV_VARS_TOTAL_BYTES = 3600
 BAKED_CONFIG_FILENAME = "agent_config.json"
-
-# Guardrail on the user-authored portion of the system prompt specifically
-# (agent_description + behavioral_guidelines + output_expectations — what the
-# "Agent Behavior" textarea in the deploy form actually controls), checked
-# before any AWS work starts. This is deliberately conservative: it reserves
-# ~700 bytes out of the 1200-byte safety target above for the fixed OTEL/
-# workload-identity env vars plus the AGENT_CONFIG_JSON skeleton (model_id,
-# max_tokens, integrations, etc.), which varies per agent but rarely exceeds
-# that. It does NOT cover skill content folded into the prompt later —
-# that's expected to be large and is already handled by baking the config
-# into the artifact (bake_config_into_artifact), not by blocking the deploy.
-MAX_SYSTEM_PROMPT_BYTES = 500
 
 
 def env_vars_total_bytes(env_vars: dict[str, str]) -> int:
-    """Approximate the aggregate size AgentCore counts against the V2
-    environmentVariables payload cap: every key's and value's UTF-8 byte
-    length, summed."""
+    """The size AgentCore counts against the environmentVariables payload
+    limit: every key's and value's UTF-8 byte length, summed."""
     return sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) for k, v in env_vars.items())
 
 

@@ -1,4 +1,6 @@
 """Tests for agent deployment endpoints and extended agent router functionality."""
+
+import json
 import unittest
 from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
@@ -289,6 +291,107 @@ class TestAgentsDeployRouter(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["deployment_status"], "deployed")
         mock_update_runtime.assert_called_once()
+
+    LONG_PROMPT = "You are a meticulous assistant. " * 200  # ~6.4 KB
+
+    def _deploy_with_prompt(self, name: str, prompt: str):
+        return self.client.post(
+            "/api/agents",
+            json={
+                "tags": {"loom:group": "demo"},
+                "source": "deploy",
+                "role_arn": "arn:aws:iam::123456789012:role/test-role",
+                "name": name,
+                "model_id": "us.anthropic.claude-sonnet-4-6-v1",
+                "agent_description": prompt,
+            },
+        )
+
+    @patch("app.routers.agents.bake_config_into_artifact")
+    @patch("app.routers.agents.create_runtime")
+    @patch("app.routers.agents.build_agent_artifact")
+    def test_long_system_prompt_deploys_through_baked_config(
+        self, mock_build_artifact, mock_create_runtime, mock_bake
+    ):
+        """A prompt of any length deploys (issue #139): when the config doesn't
+        fit in environmentVariables it goes into the artifact instead."""
+        mock_build_artifact.return_value = ("my-bucket", "artifacts/agent.zip")
+        mock_create_runtime.return_value = {
+            "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-long",
+            "agentRuntimeId": "rt-long",
+            "status": "ACTIVE",
+        }
+
+        response = self._deploy_with_prompt("long_prompt_agent", self.LONG_PROMPT)
+
+        self.assertEqual(response.status_code, 201, response.text)
+        env_vars = mock_create_runtime.call_args.kwargs["env_vars"]
+        self.assertEqual(env_vars["AGENT_CONFIG_PATH"], "agent_config.json")
+        self.assertNotIn("AGENT_CONFIG_JSON", env_vars)
+        bucket, key, baked_json, _region = mock_bake.call_args.args
+        self.assertEqual((bucket, key), ("my-bucket", "artifacts/agent.zip"))
+        self.assertIn(self.LONG_PROMPT.strip(), json.loads(baked_json)["system_prompt"])
+        agent = self.session.query(Agent).filter(Agent.name == "long_prompt_agent").first()
+        self.assertEqual(agent.deployment_status, "deployed")
+
+    @patch("app.routers.agents.bake_config_into_artifact")
+    @patch("app.routers.agents.create_runtime")
+    @patch("app.routers.agents.build_agent_artifact")
+    def test_prompt_over_the_old_500_byte_cap_stays_inline(
+        self, mock_build_artifact, mock_create_runtime, mock_bake
+    ):
+        """A 1.5 KB prompt was rejected with a 400 before issue #139; it now
+        deploys and fits inline under the 4000-byte environmentVariables limit."""
+        mock_build_artifact.return_value = ("my-bucket", "artifacts/agent.zip")
+        mock_create_runtime.return_value = {
+            "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-mid",
+            "agentRuntimeId": "rt-mid",
+            "status": "ACTIVE",
+        }
+        prompt = "Answer briefly and cite sources. " * 45  # ~1.5 KB
+
+        response = self._deploy_with_prompt("mid_prompt_agent", prompt)
+
+        self.assertEqual(response.status_code, 201, response.text)
+        env_vars = mock_create_runtime.call_args.kwargs["env_vars"]
+        self.assertIn(prompt.strip(), json.loads(env_vars["AGENT_CONFIG_JSON"])["system_prompt"])
+        self.assertNotIn("AGENT_CONFIG_PATH", env_vars)
+        mock_bake.assert_not_called()
+
+    @patch("app.routers.agents.bake_config_into_artifact")
+    @patch("app.routers.agents.update_runtime")
+    @patch("app.routers.agents.create_runtime")
+    @patch("app.routers.agents.build_agent_artifact")
+    def test_long_system_prompt_redeploys_through_baked_config(
+        self, mock_build_artifact, mock_create_runtime, mock_update_runtime, mock_bake
+    ):
+        mock_build_artifact.return_value = ("my-bucket", "artifacts/agent.zip")
+        mock_create_runtime.return_value = {
+            "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/rt-edit",
+            "agentRuntimeId": "rt-edit",
+            "status": "ACTIVE",
+        }
+        mock_update_runtime.return_value = {"agentRuntimeId": "rt-edit", "status": "ACTIVE"}
+        agent_id = self._deploy_with_prompt("edit_prompt_agent", "Be helpful.").json()["id"]
+        mock_bake.assert_not_called()
+
+        response = self.client.put(
+            f"/api/agents/{agent_id}/redeploy-deploy",
+            json={
+                "tags": {"loom:group": "demo"},
+                "source": "deploy",
+                "role_arn": "arn:aws:iam::123456789012:role/test-role",
+                "name": "edit_prompt_agent",
+                "model_id": "us.anthropic.claude-sonnet-4-6-v1",
+                "agent_description": self.LONG_PROMPT,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        env_vars = mock_update_runtime.call_args.kwargs["env_vars"]
+        self.assertEqual(env_vars["AGENT_CONFIG_PATH"], "agent_config.json")
+        self.assertNotIn("AGENT_CONFIG_JSON", env_vars)
+        mock_bake.assert_called_once()
 
     def test_redeploy_registered_agent_rejected(self):
         """Test that redeploying a registered (non-deployed) agent returns 400."""

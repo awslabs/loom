@@ -3,18 +3,29 @@ import json
 import logging
 from datetime import datetime, timedelta
 from typing import Any
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.dependencies.auth import UserInfo, require_scopes
+from app.dependencies.auth import UserInfo, get_current_user, require_scopes
 from app.routers.utils import filter_visible_resources, visible_agent_ids
 from app.models.agent import Agent
 from app.models.invocation import Invocation
 from app.models.session import InvocationSession
 from app.routers.agents import AGENTCORE_RUNTIME_PRICING
 from app.models.memory import Memory
+from app.services.cost_breakdown import (
+    DIMENSIONS,
+    SELF_DIMENSIONS,
+    SUM_COLUMNS,
+    BreakdownFilters,
+    cost_breakdown,
+    derive_costs,
+    empty_sums,
+    resolve_scope,
+    visible_idp_group,
+)
 from app.services.cloudwatch import (
     get_memory_log_events,
     get_usage_log_events_by_time,
@@ -124,52 +135,22 @@ def get_cost_dashboard(
 
         inv_count = q.count()
 
-        # Include agents even if they have zero invocations (show $0 costs)
-        if inv_count == 0:
-            input_sum = output_sum = cache_read_sum = cache_write_sum = 0
-            est_cost = duration_ms_sum = idle_cpu = idle_mem = stm = ltm = 0.0
-            rt_cpu = compute_mem = rt_mem = rt_total = mem_total = grand_total = 0.0
-        else:
-            input_sum = q.with_entities(func.sum(Invocation.input_tokens)).scalar() or 0
-            output_sum = q.with_entities(func.sum(Invocation.output_tokens)).scalar() or 0
-            cache_read_sum = q.with_entities(func.sum(Invocation.cache_read_input_tokens)).scalar() or 0
-            cache_write_sum = q.with_entities(func.sum(Invocation.cache_write_input_tokens)).scalar() or 0
-            est_cost = q.with_entities(func.sum(Invocation.estimated_cost)).scalar() or 0.0
-            duration_ms_sum = q.with_entities(func.sum(Invocation.client_duration_ms)).scalar() or 0.0
-            idle_cpu = q.with_entities(func.sum(Invocation.idle_cpu_cost)).scalar() or 0.0
-            idle_mem = q.with_entities(func.sum(Invocation.idle_memory_cost)).scalar() or 0.0
-            stm = q.with_entities(func.sum(Invocation.stm_cost)).scalar() or 0.0
-            ltm = q.with_entities(func.sum(Invocation.ltm_cost)).scalar() or 0.0
-
-            # Recompute CPU and memory from duration using current pricing defaults
-            total_hours = duration_ms_sum / 1000 / 3600
-            compute_cpu = total_hours * AGENTCORE_RUNTIME_PRICING["default_vcpu"] * AGENTCORE_RUNTIME_PRICING["cpu_per_vcpu_hour"]
-            compute_mem = total_hours * AGENTCORE_RUNTIME_PRICING["default_memory_gb"] * AGENTCORE_RUNTIME_PRICING["memory_per_gb_hour"]
-
-            # Derived totals — apply I/O wait discount to CPU; idle is memory only
-            rt_cpu = compute_cpu * cpu_factor
-            rt_mem = compute_mem + idle_mem
-            rt_total = rt_cpu + rt_mem
-            mem_total = stm + ltm
-            grand_total = est_cost + rt_total + mem_total
+        # Include agents even if they have zero invocations (show $0 costs).
+        # The cost math is shared with the breakdown endpoint (derive_costs) so
+        # the two views always agree.
+        sums = empty_sums()
+        if inv_count:
+            sums["invocations"] = inv_count
+            for name, column in SUM_COLUMNS.items():
+                sums[name] = q.with_entities(func.sum(column)).scalar() or 0
+        derived = derive_costs(sums, cpu_factor, AGENTCORE_RUNTIME_PRICING)
 
         entry: dict[str, Any] = {
             "agent_id": agent.id,
             "agent_name": agent.name,
             "model_id": None,
-            "total_invocations": inv_count,
-            "total_input_tokens": input_sum,
-            "total_output_tokens": output_sum,
-            "total_cache_read_input_tokens": cache_read_sum,
-            "total_cache_write_input_tokens": cache_write_sum,
-            "total_estimated_cost": round(est_cost, 6),
-            "total_compute_cpu_cost": round(rt_cpu, 6),
-            "total_compute_memory_cost": round(compute_mem, 6),
-            "total_idle_cpu_cost": round(idle_cpu, 6),
-            "total_idle_memory_cost": round(idle_mem, 6),
-            "total_stm_cost": round(stm, 6),
-            "total_ltm_cost": round(ltm, 6),
-            "avg_cost_per_invocation": round(grand_total / inv_count, 6) if inv_count else 0,
+            **{k: derived[k] for k in _ZERO_COSTS},
+            "avg_cost_per_invocation": derived["avg_cost_per_invocation"],
         }
 
         # Extract model_id from config entries
@@ -184,18 +165,8 @@ def get_cost_dashboard(
 
         agent_costs.append(entry)
 
-        totals["total_invocations"] += inv_count
-        totals["total_input_tokens"] += input_sum
-        totals["total_output_tokens"] += output_sum
-        totals["total_cache_read_input_tokens"] += cache_read_sum
-        totals["total_cache_write_input_tokens"] += cache_write_sum
-        totals["total_estimated_cost"] += est_cost
-        totals["total_compute_cpu_cost"] += rt_cpu
-        totals["total_compute_memory_cost"] += compute_mem
-        totals["total_idle_cpu_cost"] += idle_cpu
-        totals["total_idle_memory_cost"] += idle_mem
-        totals["total_stm_cost"] += stm
-        totals["total_ltm_cost"] += ltm
+        for key in _ZERO_COSTS:
+            totals[key] += derived[key]
 
     # Round float totals
     for k, v in totals.items():
@@ -213,6 +184,76 @@ def get_cost_dashboard(
             + x["total_stm_cost"] + x["total_ltm_cost"]
         ), reverse=True),
     }
+
+
+MAX_FILTER_VALUES = 100
+MAX_FILTER_VALUE_LENGTH = 256
+# Own-usage requests refresh idle costs for the caller's sessions in range,
+# so the range is bounded for them.
+MAX_SELF_DAYS = 90
+
+
+@router.get("/costs/breakdown")
+def get_cost_breakdown(
+    dimension: str = Query("agent", description="agent, user, idp_group, agent_group or day"),
+    days: int = Query(30, ge=0, le=3650, description="Number of days to aggregate (0 = all time)"),
+    agent_id: list[int] = Query(default_factory=list, description="Only these agents"),
+    user_id: list[str] = Query(default_factory=list, description="Only these users ('' = unattributed)"),
+    idp_group: list[str] = Query(default_factory=list, description="Only sessions in these IdP groups"),
+    agent_group: list[str] = Query(default_factory=list, description="Only agents with these loom:group tags"),
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Cost broken down by one dimension, over any combination of filters (issue #21).
+
+    Callers with costs:read see the agents they can see (every agent for a
+    super-admin); IdP groups they aren't in are shown as "Other groups".
+    Everyone else sees only their own usage, by agent or by day, and the
+    user and group filters don't apply to them.
+    """
+    if dimension not in DIMENSIONS:
+        raise HTTPException(422, f"dimension must be one of {', '.join(DIMENSIONS)}")
+    for name, values in (("agent_id", agent_id), ("user_id", user_id),
+                         ("idp_group", idp_group), ("agent_group", agent_group)):
+        if len(values) > MAX_FILTER_VALUES:
+            raise HTTPException(422, f"At most {MAX_FILTER_VALUES} {name} values")
+        if any(len(str(v)) > MAX_FILTER_VALUE_LENGTH for v in values):
+            raise HTTPException(422, f"Each {name} value must be at most {MAX_FILTER_VALUE_LENGTH} characters")
+
+    scope = resolve_scope(db, user, visible_agent_ids(db, user) if "costs:read" in user.scopes else None)
+    if scope.kind == "self":
+        # Only callers who can invoke agents have usage of their own.
+        if "invoke" not in user.scopes:
+            raise HTTPException(403, "Viewing costs requires the costs:read or invoke scope")
+        if dimension not in SELF_DIMENSIONS:
+            raise HTTPException(403, "Viewing costs by user or group requires the costs:read scope")
+        if not 1 <= days <= MAX_SELF_DAYS:
+            raise HTTPException(422, f"days must be between 1 and {MAX_SELF_DAYS} for your own usage")
+        user_id, idp_group, agent_group = [], [], []
+
+    if scope.group_tags is not None:
+        hidden = [g for g in idp_group if not visible_idp_group(g, scope)]
+        if hidden:
+            # Filtering by a group you can't see would reveal whether it exists.
+            raise HTTPException(403, f"You can't filter by IdP group {hidden[0]!r}")
+
+    from app.routers.settings import get_cpu_io_wait_discount
+    cpu_factor = 1.0 - get_cpu_io_wait_discount(db)
+
+    if scope.kind == "self":
+        # The cost dashboard refreshes idle costs for the sessions it shows;
+        # nobody loads it for one user's own view, so refresh theirs here.
+        from app.routers.invocations import compute_live_status, _backfill_idle_costs
+        own = db.query(InvocationSession).filter(
+            InvocationSession.user_id == scope.self_user,
+            InvocationSession.created_at >= datetime.utcnow() - timedelta(days=days),
+        )
+        for sess in (own.all() if scope.self_user else []):
+            _backfill_idle_costs(sess, compute_live_status(sess, db), db)
+
+    filters = BreakdownFilters(agent_ids=agent_id, users=user_id, idp_groups=idp_group,
+                               agent_groups=agent_group, days=days)
+    return cost_breakdown(db, scope, dimension, filters, cpu_factor, AGENTCORE_RUNTIME_PRICING)
 
 
 # ---------------------------------------------------------------------------

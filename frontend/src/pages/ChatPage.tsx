@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { navigateToExternal } from "@/lib/navigation";
-import { Send, Plus, Brain, LogOut, Bot, User, X, Loader2, Sun, Moon, RefreshCw, ChevronDown, Wrench, Plug, KeyRound, Unplug, Link2, UserCheck, AlertTriangle, Shield } from "lucide-react";
+import { Send, Plus, Brain, LogOut, Bot, User, X, Loader2, Sun, Moon, RefreshCw, ChevronDown, Wrench, Plug, KeyRound, Unplug, Link2, UserCheck, AlertTriangle, Shield, BarChart3 } from "lucide-react";
+import { MyUsagePanel } from "@/components/MyUsagePanel";
 import { ApprovalRequestBubble } from "@/components/ApprovalDialog";
 import { ElicitationRequestBubble } from "@/components/ElicitationDialog";
 import { Button } from "@/components/ui/button";
@@ -80,6 +81,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
 
   // Memory panel state
   const [showMemory, setShowMemory] = useState(false);
+  const [showUsage, setShowUsage] = useState(false);
   const [memories, setMemories] = useState<MemoryResponse[]>([]);
   const [memoryRecords, setMemoryRecords] = useState<MemoryRecordItem[]>([]);
   const [memoryRecordsLoading, setMemoryRecordsLoading] = useState(false);
@@ -961,7 +963,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
                 variant="outline"
                 size="sm"
                 className="w-full gap-2"
-                onClick={() => setShowMemory((v) => !v)}
+                onClick={() => { setShowUsage(false); setShowMemory((v) => !v); }}
               >
                 <Brain className="h-3.5 w-3.5" />
                 My Memory
@@ -979,6 +981,13 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
                 </span>
               </div>
               <div className="flex items-center gap-1">
+                <button
+                  onClick={() => { setShowMemory(false); setShowUsage((v) => !v); }}
+                  className={`transition-colors ${showUsage ? "text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                  title="My usage"
+                >
+                  <BarChart3 className="h-3.5 w-3.5" />
+                </button>
                 <button
                   onClick={toggleTheme}
                   className="text-muted-foreground hover:text-foreground transition-colors"
@@ -1510,6 +1519,7 @@ export function ChatPage({ userGroups, onLogout, viewAsUser, onExitViewAs }: Cha
             onClose={() => setShowMemory(false)}
           />
         )}
+        {showUsage && <MyUsagePanel asUser={viewAsUser} onClose={() => setShowUsage(false)} />}
       </div>
     </div>
   );

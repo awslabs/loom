@@ -35,7 +35,6 @@ interface AgentDetailPageProps {
   sessionsLoading: boolean;
   onSelectSession: (sessionId: string) => void;
   onSessionsRefresh: () => void;
-  onRedeploy?: (id: number) => Promise<void>;
   onPatchAgent?: (id: number, updates: { description?: string | null; model_id?: string; allowed_model_ids?: string[] }) => Promise<AgentResponse>;
   onRefreshAgents?: () => void;
   canInvoke?: boolean;
@@ -55,7 +54,6 @@ export function AgentDetailPage({
   sessions,
   onSelectSession,
   onSessionsRefresh,
-  onRedeploy,
   onPatchAgent,
   onRefreshAgents,
   canInvoke = true,
@@ -264,7 +262,7 @@ export function AgentDetailPage({
       {/* Details tab: two-column layout — main config cards + a facts/approval rail */}
       <TabsContent value="details" className="grid grid-cols-1 gap-4 pt-4 lg:grid-cols-[1fr_320px]">
         <div className="flex min-w-0 flex-col gap-4">
-          {isDeployed && <DeploymentPanel agent={agent} onRedeploy={onRedeploy ?? (async () => {})} onPatchAgent={onPatchAgent} />}
+          {isDeployed && <DeploymentPanel agent={agent} onPatchAgent={onPatchAgent} />}
           <ModelsCard agent={agent} onPatchAgent={onPatchAgent} />
           {isDeployed && <GuardrailCard agent={agent} onUpdated={() => onRefreshAgents?.()} />}
           {isDeployed && agent.guardrail && <GuardrailInterventionsCard agentId={agent.id} onOpenSession={onSelectSession} />}

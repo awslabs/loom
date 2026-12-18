@@ -461,33 +461,77 @@ def delete_runtime(runtime_id: str, region: str) -> None:
     client.delete_agent_runtime(agentRuntimeId=runtime_id)
 
 
+class _Unset:
+    """Type of UNSET: an update_runtime() argument the caller didn't pass."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _Unset()
+
+# Fields UpdateAgentRuntime accepts that GetAgentRuntime also returns.
+# UpdateAgentRuntime replaces the whole configuration: a field it isn't given
+# is cleared or reset to its default (a live probe in issue #141 lost the
+# description, protocol, env vars and lifecycle that way), so update_runtime()
+# starts from the runtime's current values for all of them.
+_RUNTIME_UPDATE_FIELDS: tuple[str, ...] = (
+    "agentRuntimeArtifact",
+    "roleArn",
+    "networkConfiguration",
+    "description",
+    "authorizerConfiguration",
+    "requestHeaderConfiguration",
+    "protocolConfiguration",
+    "lifecycleConfiguration",
+    "metadataConfiguration",
+    "environmentVariables",
+    "filesystemConfigurations",
+    "capacityProviderConfiguration",
+)
+
+
 def update_runtime(
     runtime_id: str,
-    description: str | None = None,
-    env_vars: dict[str, str] | None = None,
+    description: str | None | _Unset = UNSET,
+    env_vars: dict[str, str] | None | _Unset = UNSET,
     role_arn: str | None = None,
-    authorizer_config: dict[str, Any] | None = None,
+    authorizer_config: dict[str, Any] | None | _Unset = UNSET,
     artifact_bucket: str | None = None,
     artifact_prefix: str | None = None,
     network_mode: str | None = None,
     vpc_subnet_ids: list[str] | None = None,
     vpc_security_group_ids: list[str] | None = None,
-    lifecycle_config: dict | None = None,
+    lifecycle_config: dict | None | _Unset = UNSET,
     region: str = "us-east-1",
 ) -> dict[str, Any]:
     """
-    Update an existing agent runtime.
+    Update an existing agent runtime, keeping whatever the caller doesn't change.
+
+    UpdateAgentRuntime replaces the runtime's whole configuration, so this reads
+    the current one with GetAgentRuntime, applies the caller's changes on top,
+    and sends the result. An argument left out keeps its current value:
+
+    - ``description``, ``env_vars``, ``authorizer_config``, ``lifecycle_config``:
+      leave out (``UNSET``) to keep, pass ``None`` to remove (the runtime then
+      has no description/env vars/authorizer, or the default lifecycle).
+    - ``role_arn``, ``network_mode``: ``None`` keeps the current value; both
+      are required by the API and can't be removed.
+    - The artifact is replaced only when both ``artifact_bucket`` and
+      ``artifact_prefix`` are given.
 
     Args:
         runtime_id: AgentCore Runtime ID to update
-        description: Optional updated description
-        env_vars: Optional updated environment variables
-        role_arn: Optional updated role ARN
-        authorizer_config: Optional authorizer configuration (e.g., {"customJWTAuthorizer": {...}})
-        artifact_bucket: Optional S3 bucket for updated artifact
-        artifact_prefix: Optional S3 key for updated artifact
-        network_mode: Optional updated network mode
-        lifecycle_config: Optional updated lifecycle configuration
+        description: Updated description
+        env_vars: Updated environment variables (replaces the whole map)
+        role_arn: Updated role ARN
+        authorizer_config: Authorizer configuration (e.g., {"customJWTAuthorizer": {...}})
+        artifact_bucket: S3 bucket for an updated artifact
+        artifact_prefix: S3 key for an updated artifact
+        network_mode: Updated network mode
+        vpc_subnet_ids: Subnets, when network_mode is VPC
+        vpc_security_group_ids: Security groups, when network_mode is VPC
+        lifecycle_config: Lifecycle configuration
         region: AWS region name
 
     Note:
@@ -502,16 +546,26 @@ def update_runtime(
     import boto3
 
     client = boto3.client("bedrock-agentcore-control", region_name=region)
+    current = client.get_agent_runtime(agentRuntimeId=runtime_id)
 
-    params: dict[str, Any] = {"agentRuntimeId": runtime_id, "platformVersion": "V2"}
-    if description is not None:
-        params["description"] = description
-    if env_vars is not None:
-        params["environmentVariables"] = env_vars
+    params: dict[str, Any] = {
+        field: current[field] for field in _RUNTIME_UPDATE_FIELDS if current.get(field) not in (None, "", {}, [])
+    }
+
+    def apply(field: str, value: Any) -> None:
+        if isinstance(value, _Unset):
+            return
+        if value is None:
+            params.pop(field, None)
+        else:
+            params[field] = value
+
+    apply("description", description)
+    apply("environmentVariables", env_vars)
+    apply("authorizerConfiguration", authorizer_config)
+    apply("lifecycleConfiguration", lifecycle_config)
     if role_arn is not None:
         params["roleArn"] = role_arn
-    if authorizer_config is not None:
-        params["authorizerConfiguration"] = authorizer_config
     if artifact_bucket and artifact_prefix:
         params["agentRuntimeArtifact"] = {
             "codeConfiguration": {
@@ -533,9 +587,9 @@ def update_runtime(
                 "securityGroups": vpc_security_group_ids or [],
             }
         params["networkConfiguration"] = network_config
-    if lifecycle_config is not None:
-        params["lifecycleConfiguration"] = lifecycle_config
 
+    params["agentRuntimeId"] = runtime_id
+    params["platformVersion"] = "V2"
     return client.update_agent_runtime(**params)
 
 

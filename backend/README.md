@@ -335,7 +335,6 @@ Write-only audit tables populated by the frontend. `audit_login` records user lo
 | `DELETE` | `/api/agents/{agent_id}?cleanup_aws=true` | Remove agent; optionally initiate async AWS deletion (returns DELETING status) |
 | `DELETE` | `/api/agents/{agent_id}/purge` | Remove agent from local DB only (after AWS deletion confirmed) |
 | `POST` | `/api/agents/{agent_id}/refresh` | Re-fetch metadata from AWS |
-| `POST` | `/api/agents/{agent_id}/redeploy` | Redeploy with current config |
 | `GET` | `/api/agents/roles` | List IAM roles for AgentCore |
 | `GET` | `/api/agents/cognito-pools` | List Cognito user pools |
 | `GET` | `/api/agents/models` | List supported Bedrock models (with display name and group) |

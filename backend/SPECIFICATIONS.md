@@ -101,6 +101,7 @@ backend/
 │       ├── memory.py        # Bedrock AgentCore Memory API wrapper
 │       ├── secrets.py       # AWS Secrets Manager wrapper with in-memory caching
 │       ├── tokens.py        # Bedrock CountTokens API with provider guard (Anthropic/Meta)
+│       ├── token_usage.py   # Measured token usage per invocation, estimate fallback, cache-aware pricing
 │       └── usage_poller.py  # Background poller: updates estimated costs with actual USAGE_LOGS data
 ├── scripts/
 │   ├── stream.py            # SSE streaming client for CLI invocations (httpx)
@@ -445,9 +446,13 @@ Each session contains one or more invocations. Timing measurements and latency d
 | `agent_start_time` | REAL | Unix timestamp parsed from "Start time:" in CloudWatch logs |
 | `cold_start_latency_ms` | REAL | `(agent_start_time - client_invoke_time) * 1000` |
 | `client_duration_ms` | REAL | `(client_done_time - client_invoke_time) * 1000` |
-| `input_tokens` | INTEGER | Estimated input token count (4 chars/token heuristic) |
-| `output_tokens` | INTEGER | Estimated output token count (4 chars/token heuristic) |
-| `estimated_cost` | REAL | Estimated cost based on model pricing |
+| `input_tokens` | INTEGER | Uncached input tokens across every model call of the invocation (Converse semantics: cache tokens are not included) |
+| `output_tokens` | INTEGER | Output tokens across every model call |
+| `cache_read_input_tokens` | INTEGER | Prompt-cache read tokens |
+| `cache_write_input_tokens` | INTEGER | Prompt-cache write tokens |
+| `model_calls` | INTEGER | Model calls the agent made (null when only estimated) |
+| `usage_source` | TEXT | Where the token counts came from: `agent_reported`, `harness_reported`, `partially_estimated` or `estimated` (null on rows from before issue #94) |
+| `estimated_cost` | REAL | Model cost of the tokens above at catalog prices, cache tokens at cache prices |
 | `compute_cost` | REAL | Deprecated; use compute_cpu_cost + compute_memory_cost |
 | `compute_cpu_cost` | REAL | Runtime CPU cost (recomputed at view time from client_duration_ms) |
 | `compute_memory_cost` | REAL | Runtime memory cost (recomputed at view time from client_duration_ms) |
@@ -657,6 +662,12 @@ The `a2a_agents` configuration is stored in the `AGENT_CONFIG_JSON` config entry
 - `auth.obo_grant_type` — `TOKEN_EXCHANGE` or `JWT_AUTHORIZATION_GRANT` (when delegation_mode is `obo`)
 
 Memory resources are stored in `AGENT_CONFIG_JSON` under `integrations.memory.resources` as an array of `{name, memory_id, arn}` objects. `integrations.memory.enabled` is set to `true` when any memory resources are selected.
+
+**Prompt caching (issue #94).** Custom agents on the `bedrock` provider can opt in with `prompt_cache: {"enabled": true, "ttl": "5m" | "1h"}` on create or redeploy. It's stored in `AGENT_CONFIG_JSON` as `prompt_cache`, returned on `AgentResponse.prompt_cache` (null when off), and carried through export and import.
+- The runtimes place the cache points. Strands uses `CacheConfig(strategy="auto", ttl, system_prompt_ttl=True, tools_ttl=True)`. ADK uses LiteLLM `cache_control_injection_points` on the system message and the latest message.
+- Either way, the tools, system prompt and conversation are cached, and every model call in a tool loop re-reads that prefix at the cache price.
+- Only Claude model IDs are cached. Other models run uncached.
+- The request is refused with 422 for managed agents and for other providers, because no cache points would be placed.
 
 **`GET /api/agents` response includes:**
 - `tags` — resolved tags (profile values + policy defaults) stored on the agent record
@@ -1015,7 +1026,7 @@ event: tool_use
 data: {"name": "mcp_server___tool_name"}
 
 event: session_end
-data: {"session_id": "uuid-...", "invocation_id": "uuid-...", "qualifier": "DEFAULT", "client_invoke_time": 1708000000.123, "client_done_time": 1708000002.456, "client_duration_ms": 2333.0, "cold_start_latency_ms": 500.0, "agent_start_time": 1708000000.623, "input_tokens": 25, "output_tokens": 150, "estimated_cost": 0.001125}
+data: {"session_id": "uuid-...", "invocation_id": "uuid-...", "qualifier": "DEFAULT", "client_invoke_time": 1708000000.123, "client_done_time": 1708000002.456, "client_duration_ms": 2333.0, "cold_start_latency_ms": 500.0, "agent_start_time": 1708000000.623, "input_tokens": 25, "output_tokens": 150, "cache_read_input_tokens": 6183, "cache_write_input_tokens": 71, "model_calls": 2, "usage_source": "agent_reported", "estimated_cost": 0.004389}
 
 event: error
 data: {"message": "Invocation failed: ..."}
@@ -1031,10 +1042,17 @@ The `error` event's message, and the invocation's stored `error_message`, come f
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/dashboard/costs` | Aggregate estimated cost data across agents. Supports `group` (loom:group tag filter) and `days` (time range: 7, 30, 90, or 0 for all) query parameters. Non-super-admins are restricted to their own group. Returns per-agent cost breakdown with totals. Recomputes runtime costs from `client_duration_ms` at view time. |
+| `GET` | `/api/dashboard/costs` | Aggregate estimated cost data across agents. Supports `group` (loom:group tag filter) and `days` (time range: 7, 30, 90, or 0 for all) query parameters. Non-super-admins are restricted to their own group. Returns per-agent cost breakdown with totals, including `total_cache_read_input_tokens` and `total_cache_write_input_tokens`. Recomputes runtime costs from `client_duration_ms` at view time. |
 | `POST` | `/api/dashboard/costs/actuals` | Pull actual costs from CloudWatch usage logs (runtime) and APPLICATION_LOGS (memory). Returns per-agent, per-session runtime cost breakdown and per-memory-resource cost breakdown. Runtime actuals only include sessions tracked in Loom. Memory actuals are unfiltered (memory pipeline session IDs do not correlate with runtime session IDs). |
 
-**Token estimation:** AgentCore does not expose token counts. A heuristic of 4 characters per token is applied to both prompt and response text. Cost is computed as `(input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price)` using per-model pricing data from `SUPPORTED_MODELS`.
+**Token usage (issue #94):** the agent runtimes measure usage from their own model calls, which include the system prompt, tool specs, history, every tool-loop call and prompt-cache hits. Loom can't see any of that. The Strands and ADK agents end each leg of an invocation with a `{"usage": {"inputTokens", "outputTokens", "cacheReadInputTokens", "cacheWriteInputTokens", "modelCalls"}}` stream event. A leg is the first call, then each approval or elicitation resume. Loom sums the legs (`services/token_usage.py`) and records `usage_source="agent_reported"`. It doesn't relay the event to the client; `session_end` carries the total.
+- Each reported value must be a non-negative int within bounds; a malformed event is ignored.
+- An agent deployed before this change reports nothing. Its invocation is estimated from the prompt and response text with the CountTokens API (falling back to 4 characters per token) and recorded as `usage_source="estimated"`. That estimate is a lower bound.
+- Managed agents report usage in the harness stream's `metadata` events, including cache tokens (`harness_reported`). A leg with no `metadata` event is estimated from its own text, and the invocation is labelled `partially_estimated`. Issue #97 found that an inline-function leg ending in `tool_use` arrives without one.
+- Evaluation test-case runs record usage only when the agent reports it.
+- The WebSocket invoke path doesn't record invocations, so it records no usage.
+
+Cost is `input/1000 × input_price + output/1000 × output_price + cache_read/1000 × cache_read_price + cache_write/1000 × cache_write_price`. Cache prices come from LiteLLM's pricing data (`cache_read_input_token_cost`, `cache_creation_input_token_cost`), surfaced on catalog entries as `cache_read_price_per_1k_tokens` and `cache_write_price_per_1k_tokens`. A model with no cache price prices its cache tokens at the input price.
 
 **Model pricing:** `SUPPORTED_MODELS` is loaded from `backend/etc/models.json` at startup. Each entry includes `model_id`, `display_name`, `group`, `max_tokens`, `input_price_per_1k_tokens`, `output_price_per_1k_tokens`, and `pricing_as_of` fields. `AGENTCORE_RUNTIME_PRICING` is loaded from `backend/etc/runtime_pricing.json` and tracks CPU ($0.0895/vCPU-hour), Memory ($0.00945/GB-hour), default vCPU allocation (1), default memory allocation (0.5 GB), and default idle timeout (900 seconds).
 
@@ -1051,7 +1069,7 @@ The `error` event's message, and the invocation's stored `error_message`, come f
 
 **Memory actuals from CloudWatch APPLICATION_LOGS:** For each memory resource, the endpoint queries the vended log group `/aws/vendedlogs/bedrock-agentcore/memory/APPLICATION_LOGS/{memory_id}` stream `BedrockAgentCoreMemory_ApplicationLogs`. Memory pipeline session IDs are internal to AgentCore and do NOT correlate with runtime session IDs — they represent asynchronous extraction/consolidation/storage pipeline runs. The `parse_memory_log_events()` function maps `body.log` messages to pricing operations: "Retrieving memories." → LTM retrievals ($0.50/1K), "Succeeded to upsert N records." → LTM records stored ($0.75/1K/month), extraction and consolidation events are tracked as counts. Per-session breakdowns include `log_events`, `retrieve_records`, `records_stored`, `extractions`, `consolidations`, and `errors`.
 
-**Agent cost summary:** `AgentResponse` includes a computed `cost_summary` field aggregating `total_input_tokens`, `total_output_tokens`, `total_model_cost`, `total_runtime_cost`, `total_memory_cost`, `total_cost`, and `total_invocations` across all invocations for the agent.
+**Agent cost summary:** `AgentResponse` includes a computed `cost_summary` field aggregating `total_input_tokens`, `total_output_tokens`, `total_cache_read_input_tokens`, `total_cache_write_input_tokens`, `total_model_cost`, `total_runtime_cost`, `total_memory_cost`, `total_cost`, and `total_invocations` across all invocations for the agent.
 
 ### Site Settings
 
@@ -1587,6 +1605,16 @@ Wraps `boto3.client('bedrock-agentcore-control')` for memory CRUD and `boto3.cli
 
 - `compute_cold_start(client_invoke_time: float, agent_start_time: float) -> float` — returns millisecond delta.
 - `compute_client_duration(client_invoke_time: float, client_done_time: float) -> float` — returns millisecond delta.
+
+### `services/token_usage.py`
+
+One invocation's token usage and model cost (issue #94):
+
+- `parse_reported_usage(payload) -> TokenUsage | None`: validates an agent's `usage` event.
+- `UsageCollector`: sums legs as measured or estimated. `source()` gives the `usage_source`.
+- `HarnessLegTracker`: tracks managed-agent legs and estimates a leg that ends without `metadata`.
+- `finalize_usage(collector, model_id, prompt, output_text, region) -> UsageResult`: totals the legs, estimating the whole invocation when nothing was measured, and prices the result. It blocks, so async callers use `asyncio.to_thread`.
+- `apply_usage(invocation, result)` writes the result to a row, and `usage_event_fields(result)` gives the `session_end` fields.
 
 ### `services/tokens.py`
 

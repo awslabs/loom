@@ -273,6 +273,9 @@ export function CostDashboardPage({ groupRestriction, days }: CostDashboardPageP
                       <span className="font-mono text-[10.5px] text-muted-foreground">{Math.round(modelShare)}%</span>
                     </div>
                     <span className="text-[11.5px] text-muted-foreground">{formatTokens(data.total_input_tokens)} in · {formatTokens(data.total_output_tokens)} out</span>
+                    {(data.total_cache_read_input_tokens || data.total_cache_write_input_tokens) ? (
+                      <span className="text-[11.5px] text-muted-foreground">{formatTokens(data.total_cache_read_input_tokens ?? 0)} cache read · {formatTokens(data.total_cache_write_input_tokens ?? 0)} cache write</span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-1">
                     <div className="flex items-center gap-1.5">

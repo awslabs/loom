@@ -300,8 +300,8 @@ class TestModelSelection(unittest.TestCase):
         agent.set_available_qualifiers(["DEFAULT"])
         self.session.commit()
         with patch("app.routers.invocations.invoke_agent", return_value=iter([{"type": "text", "content": "hi"}])), \
-             patch("app.routers.invocations.count_input_tokens", return_value=1), \
-             patch("app.routers.invocations.count_output_tokens", return_value=1):
+             patch("app.services.token_usage.count_input_tokens", return_value=1), \
+             patch("app.services.token_usage.count_output_tokens", return_value=1):
             resp = self.client.post(f"/api/agents/{agent.id}/invoke", json={"prompt": "Hello", **body})
             self.assertEqual(resp.status_code, 200, resp.text)
             self.assertIn("hi", resp.text)

@@ -28,6 +28,7 @@ import { sendElicitationResponse, type StreamSegment } from "@/hooks/useInvoke";
 import { groupModels } from "@/lib/models";
 import { GuardrailNotice } from "@/components/GuardrailControls";
 import { guardrailRefKey, guardrailRefLabel, guardrailSummariesFromDetails, invokableGuardrails } from "@/lib/guardrails";
+import { sumUsage, totalTokens as turnTokens, usageTooltip } from "@/lib/tokenUsage";
 import type { SessionResponse, AuthorizerCredential, ModelOption, ConnectorInfo, SSESessionStart, SSESessionEnd, GuardrailConfig, GuardrailDetails, GuardrailRef } from "@/api/types";
 
 const NEW_SESSION = "__new__";
@@ -617,9 +618,9 @@ export function InvokePanel({
   const hasLiveTurn = Boolean(sessionStart);
   const hasTranscript = historicalInvocations.length > 0 || hasLiveTurn;
 
-  const histTokens = historicalInvocations.reduce((sum, inv) => sum + (inv.input_tokens ?? 0) + (inv.output_tokens ?? 0), 0);
-  const liveTokens = (sessionEnd?.input_tokens ?? 0) + (sessionEnd?.output_tokens ?? 0);
-  const totalTokens = histTokens + liveTokens;
+  const sessionUsage = sumUsage([...historicalInvocations, sessionEnd]);
+  const totalTokens = turnTokens(sessionUsage);
+  const cachedTokens = sessionUsage.cache_read_input_tokens;
   const histCost = historicalInvocations.reduce((sum, inv) => sum + (inv.estimated_cost ?? 0), 0);
   const totalCost = histCost + (sessionEnd?.estimated_cost ?? 0);
   const totalTurns = historicalInvocations.length + (hasLiveTurn ? 1 : 0);
@@ -646,13 +647,15 @@ export function InvokePanel({
               </button>
             </div>
             <div className="h-3 w-px bg-border" />
-            {[
+            {([
               ["Turns", String(totalTurns)],
-              ["Tokens", totalTokens > 0 ? totalTokens.toLocaleString() : "—"],
+              ["Tokens", totalTokens > 0 ? totalTokens.toLocaleString() : "—", usageTooltip(sessionUsage)],
+              ...(cachedTokens > 0 ? [["Cached", cachedTokens.toLocaleString(), "Input tokens read from the prompt cache"]] : []),
+              ...(sessionUsage.model_calls > 0 ? [["Model calls", String(sessionUsage.model_calls)]] : []),
               ["Latency", formatLatencyMs(lastLatencyMs)],
               ["Est. cost", formatCost(totalCost)],
-            ].map(([label, value]) => (
-              <div key={label} className="flex items-baseline gap-1.5">
+            ] as [string, string, string?][]).map(([label, value, title]) => (
+              <div key={label} className="flex items-baseline gap-1.5" title={title}>
                 <span className="font-mono text-[9.5px] tracking-wide text-muted-foreground uppercase">{label}</span>
                 <span className="font-mono text-[11.5px] tabular-nums">{value}</span>
               </div>

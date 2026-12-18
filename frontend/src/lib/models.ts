@@ -87,3 +87,24 @@ export function groupModelsByProvider(models: ModelOption[]): [string, [string, 
     })
     .map(([provider, providerModels]) => [provider, groupModels(providerModels)]);
 }
+
+/** Bedrock cross-region inference-profile prefixes (`us.anthropic...`). */
+const INFERENCE_PROFILE_PREFIXES = new Set(["us", "eu", "apac", "global", "jp", "au", "ca", "us-gov"]);
+
+/** Bedrock model providers, the segment before the model name (`anthropic.claude...`). */
+const BEDROCK_PROVIDERS = new Set([
+  "anthropic", "amazon", "openai", "deepseek", "qwen", "zai", "meta", "mistral", "cohere",
+  "ai21", "google", "minimax", "moonshot", "moonshotai", "nvidia", "writer", "twelvelabs", "stability",
+]);
+
+/** Shortens a Bedrock model ID to the part that tells models apart by dropping
+ * the inference-profile prefix and the provider, e.g.
+ * "us.anthropic.claude-sonnet-5-5" -> "claude-sonnet-5-5". IDs that aren't
+ * Bedrock-shaped (LiteLLM names like "gpt-4o") come back unchanged. */
+export function compactModelId(modelId: string): string {
+  const parts = modelId.split(".");
+  if (parts.length > 1 && INFERENCE_PROFILE_PREFIXES.has(parts[0] ?? "")) parts.shift();
+  // What's left is "provider.model..." for Bedrock; keep everything after the provider.
+  if (parts.length > 1 && BEDROCK_PROVIDERS.has(parts[0] ?? "")) parts.shift();
+  return parts.join(".");
+}

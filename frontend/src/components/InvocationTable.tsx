@@ -9,6 +9,7 @@ import {
 import { StatusPill } from "@/components/StatusPill";
 import { useTimezone } from "@/contexts/TimezoneContext";
 import { formatTimestamp, formatMs } from "@/lib/format";
+import { usageSourceLabel, usageTooltip } from "@/lib/tokenUsage";
 import type { BadgeVariant } from "@/lib/status";
 import type { InvocationResponse } from "@/api/types";
 
@@ -108,10 +109,18 @@ export function InvocationTable({ invocations, onSelectInvocation }: InvocationT
             <TableCell className="font-mono text-xs text-right">
               {formatMs(inv.client_duration_ms)}
             </TableCell>
-            <TableCell className="font-mono text-xs text-right">
+            <TableCell className="font-mono text-xs text-right" title={inv.input_tokens != null ? usageTooltip(inv) : undefined}>
               <span>{formatTokens(inv.input_tokens)}</span>
               <span className="text-muted-foreground mx-0.5">/</span>
               <span>{formatTokens(inv.output_tokens)}</span>
+              {(inv.cache_read_input_tokens || inv.cache_write_input_tokens) ? (
+                <div className="text-[10.5px] text-muted-foreground">
+                  cache {formatTokens(inv.cache_read_input_tokens ?? 0)} read · {formatTokens(inv.cache_write_input_tokens ?? 0)} write
+                </div>
+              ) : null}
+              {inv.input_tokens != null && (
+                <div className="text-[10px] tracking-wide text-muted-foreground">{usageSourceLabel(inv.usage_source)}</div>
+              )}
             </TableCell>
             <TableCell className="font-mono text-xs text-right">
               {formatCost(inv.estimated_cost)}

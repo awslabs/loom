@@ -31,6 +31,8 @@ class TestCostDashboard(unittest.TestCase):
             self.assertIn("total_idle_memory_cost", data)
             self.assertIn("total_stm_cost", data)
             self.assertIn("total_ltm_cost", data)
+            self.assertIn("total_cache_read_input_tokens", data)
+            self.assertIn("total_cache_write_input_tokens", data)
             self.assertIn("agents", data)
             self.assertIsInstance(data["total_stm_cost"], (int, float))
             self.assertIsInstance(data["total_ltm_cost"], (int, float))

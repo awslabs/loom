@@ -59,6 +59,7 @@ from src.agent import build_agent, build_model
 from src.config import AgentConfig, GuardrailConfig, load_config
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
 from src.integrations.tool_input_display import format_tool_input
+from src.integrations.usage import LegUsage
 from src.integrations.guardrails import (
     GUARDRAIL_NOT_ALLOWED_MESSAGE,
     GUARDRAIL_NOT_ALLOWED_TEXT,
@@ -293,6 +294,8 @@ async def _run_turn(
 
     run_config = RunConfig(streaming_mode=StreamingMode.SSE)
     saw_any_partial = False
+    leg_usage = LegUsage()
+    confirmations: list[dict[str, Any]] = []
 
     try:
         async for event in runner.run_async(
@@ -301,6 +304,7 @@ async def _run_turn(
             new_message=content,
             run_config=run_config,
         ):
+            leg_usage.observe(event)
             if guardrail_session:
                 for g_event in guardrail_session.poll() + guardrail_session.observe_model_calls(drain_trace_records()):
                     yield g_event
@@ -320,7 +324,10 @@ async def _run_turn(
             confirmation = _extract_confirmation_request(event.content)
             if confirmation:
                 logger.info("Agent paused for confirmation: id=%s tool=%s", confirmation["id"], confirmation["name"])
-                yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
+                # Held to the end of the turn (the run pauses here anyway), so
+                # usage goes out first: Loom waits for the approval as soon as
+                # it reads an interrupt, holding this stream open.
+                confirmations.append(confirmation)
                 continue
 
             tool_use = _extract_tool_use(event.content)
@@ -353,6 +360,18 @@ async def _run_turn(
         logger.exception("Agent stream error session_id=%s (%s): %s", session_id, type(e).__name__, e)
         detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         yield f"\n\nError: {detail}"
+        # A failed turn still reports the model calls it made.
+        usage_event = leg_usage.event()
+        if usage_event:
+            yield usage_event
+        for confirmation in confirmations:
+            yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
+    else:
+        usage_event = leg_usage.event()
+        if usage_event:
+            yield usage_event
+        for confirmation in confirmations:
+            yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
     finally:
         if capture_token is not None:
             try:

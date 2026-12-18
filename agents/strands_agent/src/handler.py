@@ -51,6 +51,7 @@ from src.integrations.guardrails import (
     guardrail_cache_key,
     resolve_invocation_guardrail,
 )
+from src.integrations.usage import LegUsage
 from src.integrations.mcp_client import has_deferred_auth_servers, _build_transport_callable, drain_token_info_events, reset_token_info_state, set_user_access_token
 from src.telemetry import trace_invocation
 
@@ -462,6 +463,8 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
         _elicit_queues[session_id] = queue
 
         async def _run_agent_task():
+            leg_usage = LegUsage(agent)
+            leg_usage_sent = False
             try:
                 with trace_invocation(invocation_id=session_id) as span:
                     span.set_attribute("agent.session_id", session_id)
@@ -507,6 +510,13 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                         for g_event in await guardrail_session.finish(_guardrail_stopped(result)):
                             await queue.put(g_event)
 
+                    # Usage before the interrupt: Loom waits for the approval
+                    # as soon as it reads one, holding this stream open.
+                    usage_event = leg_usage.event()
+                    leg_usage_sent = usage_event is not None
+                    if usage_event:
+                        await queue.put(usage_event)
+
                     if result and getattr(result, "stop_reason", None) == "interrupt":
                         interrupts = getattr(result, "interrupts", [])
                         logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -520,6 +530,11 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent task error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 await queue.put({"_error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__})
             finally:
+                # A failed leg reports the model calls it made, after its _error.
+                if not leg_usage_sent:
+                    usage_event = leg_usage.event()
+                    if usage_event:
+                        await queue.put(usage_event)
                 await queue.put(None)
 
         _agent_tasks[session_id] = asyncio.create_task(_run_agent_task())
@@ -535,6 +550,8 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
             # key (session.id) to scope a batch evaluation to one session —
             # see https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-configure.html.
             span.set_attribute("session.id", session_id)
+            leg_usage = LegUsage(agent)
+            leg_usage_sent = False
             try:
                 result = None
                 stream = agent.stream_async(agent_input, invocation_state={"session_id": session_id, "actor_id": actor_id})
@@ -576,6 +593,13 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                     for g_event in await guardrail_session.finish(_guardrail_stopped(result)):
                         yield g_event
 
+                # Usage before the interrupt: Loom waits for the approval
+                # as soon as it reads one, holding this stream open.
+                usage_event = leg_usage.event()
+                leg_usage_sent = usage_event is not None
+                if usage_event:
+                    yield usage_event
+
                 if result and getattr(result, "stop_reason", None) == "interrupt":
                     interrupts = getattr(result, "interrupts", [])
                     logger.info("Agent interrupted with %d pending approval(s)", len(interrupts))
@@ -590,6 +614,11 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 logger.exception("Agent stream error session_id=%s (%s): %s", session_id, type(e).__name__, e)
                 detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 yield f"\n\nError: {detail}"
+            if not leg_usage_sent:
+                # A failed leg still reports the model calls it made.
+                usage_event = leg_usage.event()
+                if usage_event:
+                    yield usage_event
 
 
 def _guardrail_stopped(result: Any) -> bool:
@@ -608,8 +637,9 @@ async def _drain_queue(queue: asyncio.Queue) -> AsyncGenerator[Any, None]:
                 yield {"elicitation": event["_elicitation"]}
                 return
             if "_error" in event:
+                # Not the end: the task's usage event and sentinel follow.
                 yield f"\n\nError: {event['_error']}"
-                break
+                continue
         yield event
 
 

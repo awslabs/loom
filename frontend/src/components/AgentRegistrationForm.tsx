@@ -39,7 +39,7 @@ import {
   preferredMode,
   validateGuardrailChoice,
 } from "@/lib/guardrails";
-import type { GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
+import type { GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, PromptCacheTtl, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
 import { groupModels } from "@/lib/models";
 import { toast } from "sonner";
 
@@ -244,6 +244,14 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const [codeInterpreterRegion, setCodeInterpreterRegion] = useState("us-east-1");
   const [codeInterpreterNetworkMode, setCodeInterpreterNetworkMode] = useState("SANDBOX");
   const [codeInterpreterRoleId, setCodeInterpreterRoleId] = useState<string>("");
+  const [promptCacheEnabled, setPromptCacheEnabled] = useState(false);
+  const [promptCacheTtl, setPromptCacheTtl] = useState<PromptCacheTtl>("5m");
+  // Applies a manifest's `prompt_cache` block (export/import and edit prefill).
+  const applyPromptCache = (block: unknown) => {
+    const cache = block && typeof block === "object" ? (block as Record<string, unknown>) : null;
+    setPromptCacheEnabled(!!cache?.enabled);
+    setPromptCacheTtl(cache?.ttl === "1h" ? "1h" : "5m");
+  };
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [a2aAgents, setA2aAgents] = useState<A2aAgent[]>([]);
   const [memories, setMemories] = useState<MemoryResponse[]>([]);
@@ -429,6 +437,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy as string);
+      applyPromptCache(parsed.prompt_cache);
     }).catch(() => {});
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportAgentId, models.length, dataLoaded]);
@@ -573,6 +582,11 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
 
   // Guardrail support matrix + validation (mirrors the backend's 422 rules).
   const guardrailAvail = guardrailAvailability(deploymentType, selectedProvider);
+  // Prompt caching is placed by the custom agents' Bedrock model clients (issue #94).
+  const promptCacheAvailable = deploymentType === "custom" && selectedProvider === "bedrock";
+  const promptCacheRequest = promptCacheAvailable && promptCacheEnabled
+    ? { enabled: true, ttl: promptCacheTtl }
+    : null;
   const guardrailDefaultLocked = !!guardrailDefault?.enabled && !!guardrailDefault.locked;
   const guardrailOptions = guardrailSelectionOptions(guardrailDefault, guardrailSelection);
   const guardrailError = validateGuardrailChoice(guardrailSelection, guardrailConfig, guardrailAvail, guardrailDefault);
@@ -708,6 +722,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
       if (parsed.confirmation_policy != null) setConfirmationPolicy(parsed.confirmation_policy);
+      applyPromptCache(parsed.prompt_cache);
       return null;
     } catch {
       return "Invalid JSON. Please check the format and try again.";
@@ -807,6 +822,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       const auth = authConfigs.find((c) => c.id.toString() === selectedAuthConfigId);
       if (auth) result.authorizer = auth.name;
     }
+    if (promptCacheRequest) result.prompt_cache = promptCacheRequest;
     if (deploymentType === "managed") {
       if (harnessMaxIterations) result.max_iterations = parseInt(harnessMaxIterations, 10);
       if (harnessMaxTokens) result.max_tokens = parseInt(harnessMaxTokens, 10);
@@ -881,6 +897,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     setCodeInterpreterRegion("us-east-1");
     setCodeInterpreterNetworkMode("SANDBOX");
     setCodeInterpreterRoleId("");
+    setPromptCacheEnabled(false);
+    setPromptCacheTtl("5m");
     guardrailSelectionTouched.current = false;
     setGuardrailSelection(initialGuardrailSelection(guardrailDefault) ?? "default");
     setGuardrailConfig(emptyGuardrailConfig());
@@ -1014,6 +1032,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       };
       const deployGuardrail = buildGuardrailRequest(guardrailSelection, guardrailConfig, guardrailAvail, guardrailDefault);
       if (deployGuardrail) request.guardrail = deployGuardrail;
+      if (promptCacheRequest) request.prompt_cache = promptCacheRequest;
       await onDeploy(request);
       setSelectedAllowedModelIds([]);
       resetFormFields();
@@ -1946,6 +1965,38 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 )}
               </section>
 
+              {promptCacheAvailable && (
+                <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                  <div className="flex items-center gap-3">
+                    <span className="space-y-0.5">
+                      <span className="block text-sm font-medium">Prompt caching</span>
+                      <span className="block text-[11.5px] text-muted-foreground">Caches the system prompt, tools and conversation so repeat model calls read them at the cache price. Claude models only.</span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Prompt caching"
+                      aria-pressed={promptCacheEnabled}
+                      onClick={() => setPromptCacheEnabled(!promptCacheEnabled)}
+                      className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${promptCacheEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                    >
+                      <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                    </button>
+                  </div>
+                  {promptCacheEnabled && (
+                    <div className="grid grid-cols-3 gap-2 border-t pt-2.5">
+                      <Select value={promptCacheTtl} onValueChange={(v) => setPromptCacheTtl(v === "1h" ? "1h" : "5m")}>
+                        <SelectTrigger className="text-sm"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="5m">5 minutes</SelectItem>
+                          <SelectItem value="1h">1 hour</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <span className="col-span-2 self-center text-[11.5px] text-muted-foreground">Cache lifetime. 1 hour needs a model that supports it and costs more to write.</span>
+                    </div>
+                  )}
+                </section>
+              )}
+
               <section className="space-y-2">
                 <div className="flex items-center gap-2">
                   <h4 className="text-sm font-medium">Memory</h4>
@@ -2161,6 +2212,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           {" · "}{selectedSkillIds.length > 0 ? `${selectedSkillIds.length} skill${selectedSkillIds.length === 1 ? "" : "s"}` : "no skills"}
                           {" · "}{totalConnectedTools > 0 ? `${totalConnectedTools} tool${totalConnectedTools === 1 ? "" : "s"}` : "no tools"}
                           {" · "}CI {codeInterpreterEnabled ? "on" : "off"}
+                          {promptCacheAvailable && <>{" · "}cache {promptCacheRequest ? promptCacheRequest.ttl : "off"}</>}
                         </div>
                         <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>

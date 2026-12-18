@@ -55,7 +55,14 @@ from app.services.credential import credential_provider_name
 from app.services.mcp import user_api_key_secret_name
 from app.services.latency import compute_client_duration, compute_cold_start
 from app.services.secrets import get_secret
-from app.services.tokens import count_input_tokens, count_output_tokens
+from app.services.token_usage import (
+    USAGE_SOURCE_HARNESS,
+    HarnessLegTracker,
+    UsageCollector,
+    apply_usage,
+    finalize_usage,
+    usage_event_fields,
+)
 from app.services.tool_input_display import APPROVAL_INPUT_MAX_BYTES, format_tool_input
 from app.routers.agents import derive_log_group
 
@@ -185,6 +192,10 @@ class InvocationResponse(BaseModel):
     error_message: str | None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
+    model_calls: int | None = None
+    usage_source: str | None = None
     estimated_cost: float | None = None
     compute_cost: float | None = None
     compute_cpu_cost: float | None = None
@@ -423,12 +434,16 @@ def _finalize_invocation(
     thinking_chunks: list[str],
     client_invoke_time: float,
     chunk_generator: Any | None = None,
+    usage: UsageCollector | None = None,
 ) -> None:
     """Finalize an invocation: drain remaining chunks, compute metrics, update DB.
 
     Designed to run in a background thread so that metrics are captured even
-    when the client disconnects mid-stream.
+    when the client disconnects mid-stream. ``usage`` carries whatever the
+    agent reported before the disconnect; the drain adds the rest.
     """
+    if usage is None:
+        usage = UsageCollector()
     # Drain any remaining chunks from the agent stream
     if chunk_generator is not None:
         try:
@@ -438,6 +453,9 @@ def _finalize_invocation(
                 elif chunk.get("type") == "structured":
                     structured = chunk["content"]
                     if isinstance(structured, dict):
+                        if "usage" in structured:
+                            usage.record_agent_event(structured["usage"])
+                            continue
                         data = structured.get("data")
                         if isinstance(data, str) and data:
                             response_chunks.append(data)
@@ -491,30 +509,9 @@ def _finalize_invocation(
     except Exception as cw_err:
         logger.exception("[finalize] CloudWatch retrieval failed for session %s: %s", session_id, cw_err)
 
-    # Token counting
+    # Token usage: what the agent reported, else an estimate
     output_text = "".join(response_chunks) if response_chunks else ""
-    if agent_model_id:
-        input_tokens = count_input_tokens(agent_model_id, prompt, region)
-        output_tokens = count_output_tokens(agent_model_id, output_text, region)
-    else:
-        input_tokens = max(1, len(prompt) // 4)
-        output_tokens = max(1, len(output_text) // 4)
-        logger.info("[finalize] Token count via heuristic (no model_id): input=%d output=%d", input_tokens, output_tokens)
-
-    # Cost calculation
-    estimated_cost = None
-    if agent_model_id:
-        from app.routers.agents import DEFAULT_REGION
-        from app.services.model_catalog import get_merged_models
-        models = get_merged_models(DEFAULT_REGION)
-        model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-        if model_pricing:
-            input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-            output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-            estimated_cost = round(
-                (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price),
-                6,
-            )
+    usage_result = finalize_usage(usage, agent_model_id, prompt, output_text, region)
 
     # Compute cost: estimate from measured duration using default resource allocation.
     duration_seconds = client_done_time - client_invoke_time
@@ -546,9 +543,7 @@ def _finalize_invocation(
                 inv.cold_start_latency_ms = compute_cold_start(client_invoke_time, agent_start_time_val)
             inv.response_text = "".join(response_chunks) if response_chunks else None
             inv.thinking_text = "\n".join(thinking_chunks) if thinking_chunks else None
-            inv.input_tokens = input_tokens
-            inv.output_tokens = output_tokens
-            inv.estimated_cost = estimated_cost
+            apply_usage(inv, usage_result)
             inv.compute_cost = compute_cost
             inv.compute_cpu_cost = compute_cpu_cost
             inv.compute_memory_cost = compute_memory_cost
@@ -564,8 +559,8 @@ def _finalize_invocation(
         if sess:
             sess.status = "complete"
         db.commit()
-        logger.info("[finalize] Completed finalization for invocation %s (cost_source=%s input=%d output=%d cost=%s)",
-                     invocation_id, cost_source, input_tokens, output_tokens, estimated_cost)
+        logger.info("[finalize] Completed finalization for invocation %s (cost_source=%s usage_source=%s cost=%s)",
+                     invocation_id, cost_source, usage_result.usage_source, usage_result.estimated_cost)
     except Exception as e:
         db.rollback()
         logger.exception("[finalize] DB update failed for invocation %s: %s", invocation_id, e)
@@ -672,6 +667,7 @@ async def invoke_agent_stream(
     # Shared state between streaming and finalization
     response_chunks: list[str] = []
     thinking_chunks: list[str] = []
+    usage = UsageCollector()
     chunk_generator = None
     stream_drained = False
     aws_request_id: str | None = None
@@ -716,6 +712,11 @@ async def invoke_agent_stream(
                 structured = chunk["content"]
                 if isinstance(structured, dict):
                     logger.info("Structured event keys: %s", list(structured.keys()))
+                    # Token usage the agent measured for this leg (issue #94).
+                    # Recorded, not relayed: session_end carries the total.
+                    if "usage" in structured:
+                        usage.record_agent_event(structured["usage"])
+                        continue
                     # Guardrail intervention/detection reported by the agent
                     # runtime (issue #17) — Loom only relays it.
                     guardrail_evt = structured.get("guardrail")
@@ -791,6 +792,9 @@ async def invoke_agent_stream(
                             elif rchunk.get("type") == "structured":
                                 rs = rchunk["content"]
                                 if isinstance(rs, dict):
+                                    if "usage" in rs:
+                                        usage.record_agent_event(rs["usage"])
+                                        continue
                                     rguard = rs.get("guardrail")
                                     if isinstance(rguard, dict):
                                         yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
@@ -880,6 +884,9 @@ async def invoke_agent_stream(
                                 elif rchunk.get("type") == "structured":
                                     rs = rchunk["content"]
                                     if isinstance(rs, dict):
+                                        if "usage" in rs:
+                                            usage.record_agent_event(rs["usage"])
+                                            continue
                                         rguard = rs.get("guardrail")
                                         if isinstance(rguard, dict):
                                             yield format_sse_event("guardrail", sanitize_guardrail_event(rguard))
@@ -972,29 +979,12 @@ async def invoke_agent_stream(
         invocation.response_text = "".join(response_chunks) if response_chunks else None
         invocation.thinking_text = "\n".join(thinking_chunks) if thinking_chunks else None
 
-        # Token counting via Bedrock CountTokens API (falls back to heuristic)
+        # Token usage: what the agent reported, else an estimate (CountTokens
+        # API, falling back to a heuristic) from the prompt and response.
         output_text = "".join(response_chunks) if response_chunks else ""
-        if agent_model_id:
-            input_tokens = await asyncio.to_thread(count_input_tokens, agent_model_id, prompt, region)
-            output_tokens = await asyncio.to_thread(count_output_tokens, agent_model_id, output_text, region)
-        else:
-            input_tokens = max(1, len(prompt) // 4)
-            output_tokens = max(1, len(output_text) // 4)
-            logger.info("Token count via heuristic (no model_id): input=%d output=%d", input_tokens, output_tokens)
-
-        # Cost calculation
-        estimated_cost = None
-        if agent_model_id:
-            from app.routers.agents import DEFAULT_REGION
-            from app.services.model_catalog import get_merged_models
-            models = await asyncio.to_thread(get_merged_models, DEFAULT_REGION)
-            model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-            if model_pricing:
-                input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-                output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-                estimated_cost = round(
-                    (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price), 6,
-                )
+        usage_result = await asyncio.to_thread(
+            finalize_usage, usage, agent_model_id, prompt, output_text, region,
+        )
 
         # Compute cost: estimate from measured duration using default resource allocation.
         duration_seconds = client_done_time - client_invoke_time
@@ -1013,9 +1003,7 @@ async def invoke_agent_stream(
 
         # Note: idle costs are NOT set here — they are backfilled when the
         # session enters idle state (see _backfill_idle_costs).
-        invocation.input_tokens = input_tokens
-        invocation.output_tokens = output_tokens
-        invocation.estimated_cost = estimated_cost
+        apply_usage(invocation, usage_result)
         invocation.compute_cost = compute_cost
         invocation.compute_cpu_cost = compute_cpu_cost
         invocation.compute_memory_cost = compute_memory_cost
@@ -1037,9 +1025,7 @@ async def invoke_agent_stream(
             "client_duration_ms": invocation.client_duration_ms,
             "cold_start_latency_ms": invocation.cold_start_latency_ms,
             "agent_start_time": invocation.agent_start_time,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "estimated_cost": estimated_cost,
+            **usage_event_fields(usage_result),
             "compute_cost": compute_cost,
             "compute_cpu_cost": round(compute_cpu_cost * (1.0 - _get_io_discount(db)), 6),
             "compute_memory_cost": compute_memory_cost,
@@ -1089,7 +1075,7 @@ async def invoke_agent_stream(
                 args=(
                     invocation_id, session_id, runtime_id, qualifier, region,
                     agent_model_id, prompt, response_chunks, thinking_chunks,
-                    client_invoke_time, remaining_gen,
+                    client_invoke_time, remaining_gen, usage,
                 ),
                 daemon=True,
             )
@@ -1295,8 +1281,9 @@ async def invoke_harness_agent_stream(
         return
 
     response_chunks: list[str] = []
-    harness_input_tokens = 0
-    harness_output_tokens = 0
+    usage = UsageCollector(measured_source=USAGE_SOURCE_HARNESS)
+    legs = HarnessLegTracker(usage, agent_model_id, agent.region)
+    legs.start(prompt)
 
     try:
         chunk_generator = invoke_harness_stream(
@@ -1329,6 +1316,7 @@ async def invoke_harness_agent_stream(
             if chunk.get("type") == "text":
                 text_content = chunk["content"]
                 response_chunks.append(text_content)
+                legs.add_text(text_content)
                 yield format_sse_event("chunk", {"text": text_content})
             elif chunk.get("type") == "tool_use_stop":
                 # Inline function HITL: the harness paused waiting for a tool result.
@@ -1344,6 +1332,8 @@ async def invoke_harness_agent_stream(
                     tool_name = pending_tool_stop.get("tool_name") or "user_confirmation"
                     tool_input = pending_tool_stop.get("tool_input", {})
                     pending_tool_stop = None
+                    # The leg that asked for this tool is over.
+                    await asyncio.to_thread(legs.finish, tool_input)
 
                     logger.info(
                         "HITL inline function called: tool=%s id=%s input=%s",
@@ -1394,6 +1384,7 @@ async def invoke_harness_agent_stream(
                         "HITL resuming harness: tool=%s status=%s content=%s",
                         tool_name, tool_result_status, tool_result_content,
                     )
+                    legs.start(tool_result_content)
                     resume_generator = resume_harness_stream(
                         harness_arn=agent.arn,
                         session_id=session_id,
@@ -1419,6 +1410,7 @@ async def invoke_harness_agent_stream(
                         if rchunk.get("type") == "text":
                             text_c = rchunk["content"]
                             response_chunks.append(text_c)
+                            legs.add_text(text_c)
                             yield format_sse_event("chunk", {"text": text_c})
                         elif rchunk.get("type") == "structured":
                             rs = rchunk["content"]
@@ -1427,12 +1419,13 @@ async def invoke_harness_agent_stream(
                                 if isinstance(rtool, dict) and rtool.get("name"):
                                     yield format_sse_event("tool_use", {"name": rtool["name"]})
                         elif rchunk.get("type") == "metadata":
-                            rmeta = rchunk.get("content", {})
-                            harness_input_tokens += rmeta.get("input_tokens", 0)
-                            harness_output_tokens += rmeta.get("output_tokens", 0)
+                            legs.add_metadata(rchunk.get("content", {}))
                         elif rchunk.get("type") == "tool_use_stop":
                             pending_tool_stop = rchunk["content"]
                             break
+                    if pending_tool_stop is None:
+                        # This resume ended the turn (no further tool call).
+                        await asyncio.to_thread(legs.finish)
 
             elif chunk.get("type") == "structured":
                 structured = chunk["content"]
@@ -1453,46 +1446,27 @@ async def invoke_harness_agent_stream(
                     if isinstance(elicitation_req, dict):
                         yield format_sse_event("elicitation_request", elicitation_req)
             elif chunk.get("type") == "metadata":
-                meta = chunk.get("content", {})
-                harness_input_tokens = meta.get("input_tokens", 0)
-                harness_output_tokens = meta.get("output_tokens", 0)
+                legs.add_metadata(chunk.get("content", {}))
+
+        # The first leg, if it ended the turn without a tool call.
+        await asyncio.to_thread(legs.finish)
 
         client_done_time = time.time()
         invocation.client_done_time = client_done_time
         invocation.client_duration_ms = compute_client_duration(client_invoke_time, client_done_time)
         invocation.response_text = "".join(response_chunks) if response_chunks else None
 
-        # Use token counts from harness metadata (no heuristic needed)
-        input_tokens = harness_input_tokens
-        output_tokens = harness_output_tokens
-        if input_tokens == 0 and output_tokens == 0:
-            output_text = "".join(response_chunks) if response_chunks else ""
-            if agent_model_id:
-                input_tokens = await asyncio.to_thread(count_input_tokens, agent_model_id, prompt, agent.region)
-                output_tokens = await asyncio.to_thread(count_output_tokens, agent_model_id, output_text, agent.region)
-            else:
-                input_tokens = max(1, len(prompt) // 4)
-                output_tokens = max(1, len(output_text) // 4)
-
-        estimated_cost = None
-        if agent_model_id:
-            from app.routers.agents import DEFAULT_REGION
-            from app.services.model_catalog import get_merged_models
-            models = await asyncio.to_thread(get_merged_models, DEFAULT_REGION)
-            model_pricing = next((m for m in models if m["model_id"] == agent_model_id), None)
-            if model_pricing:
-                input_price = model_pricing.get("input_price_per_1k_tokens", 0)
-                output_price = model_pricing.get("output_price_per_1k_tokens", 0)
-                estimated_cost = round(
-                    (input_tokens / 1000 * input_price) + (output_tokens / 1000 * output_price), 6,
-                )
+        # Token usage from the harness metadata of each leg; a leg that
+        # reported none was estimated when it ended (HarnessLegTracker).
+        output_text = "".join(response_chunks) if response_chunks else ""
+        usage_result = await asyncio.to_thread(
+            finalize_usage, usage, agent_model_id, prompt, output_text, agent.region,
+        )
 
         duration_seconds = client_done_time - client_invoke_time
         compute_cpu_cost, compute_memory_cost, compute_cost = _estimate_compute_costs(duration_seconds)
 
-        invocation.input_tokens = input_tokens
-        invocation.output_tokens = output_tokens
-        invocation.estimated_cost = estimated_cost
+        apply_usage(invocation, usage_result)
         invocation.compute_cost = compute_cost
         invocation.compute_cpu_cost = compute_cpu_cost
         invocation.compute_memory_cost = compute_memory_cost
@@ -1511,9 +1485,7 @@ async def invoke_harness_agent_stream(
             "client_duration_ms": invocation.client_duration_ms,
             "cold_start_latency_ms": None,
             "agent_start_time": None,
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "estimated_cost": estimated_cost,
+            **usage_event_fields(usage_result),
             "compute_cost": compute_cost,
             "compute_cpu_cost": compute_cpu_cost,
             "compute_memory_cost": compute_memory_cost,

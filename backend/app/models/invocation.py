@@ -32,6 +32,16 @@ class Invocation(Base):
     # Token usage and cost
     input_tokens = Column(Integer, nullable=True)
     output_tokens = Column(Integer, nullable=True)
+    # Prompt-cache tokens, counted apart from input_tokens (the uncached
+    # input, as Bedrock Converse reports it) — issue #94.
+    cache_read_input_tokens = Column(Integer, nullable=True)
+    cache_write_input_tokens = Column(Integer, nullable=True)
+    # Model calls the agent made for this invocation (its tool loop).
+    model_calls = Column(Integer, nullable=True)
+    # Where the token counts came from: "agent_reported", "harness_reported",
+    # "partially_estimated" or "estimated" (see app.services.token_usage).
+    # Separate from cost_source, which tracks compute-cost reconciliation.
+    usage_source = Column(String, nullable=True)
     estimated_cost = Column(Float, nullable=True)
 
     # Active compute costs from USAGE_LOGS (vCPU and RAM separately)
@@ -83,6 +93,10 @@ class Invocation(Base):
             "client_duration_ms": self.client_duration_ms,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
+            "cache_read_input_tokens": self.cache_read_input_tokens,
+            "cache_write_input_tokens": self.cache_write_input_tokens,
+            "model_calls": self.model_calls,
+            "usage_source": self.usage_source,
             "estimated_cost": self.estimated_cost,
             "compute_cost": self.compute_cost,
             "compute_cpu_cost": self.compute_cpu_cost,

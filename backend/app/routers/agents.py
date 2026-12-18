@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -165,6 +165,12 @@ class AgentDeployRequest(BaseModel):
     tags: dict[str, str] | None = Field(None, description="Build-time tag values")
 
 
+class PromptCacheSelection(BaseModel):
+    """Opt-in Bedrock prompt caching for a custom agent (issue #94)."""
+    enabled: bool = Field(default=False, description="Cache the system prompt, tools and conversation")
+    ttl: Literal["5m", "1h"] = Field(default="5m", description="Cache entry lifetime (1h needs a model that supports it)")
+
+
 class AgentCreateRequest(BaseModel):
     """Unified request model that accepts register, deploy, or harness payloads."""
     source: str = Field(default="register", description="Creation mode: 'register', 'deploy', or 'harness'")
@@ -212,6 +218,7 @@ class AgentCreateRequest(BaseModel):
     harness_max_tokens: int | None = Field(None, description="Max tokens for model output")
     # Guardrail selection (issue #17) — omitted means inherit the global default
     guardrail: GuardrailSelection | None = Field(None, description="Bedrock guardrail selection: inherit the default, custom, or none")
+    prompt_cache: PromptCacheSelection | None = Field(None, description="Bedrock prompt caching (custom agents, bedrock provider)")
 
 
 class AgentResponse(BaseModel):
@@ -267,6 +274,8 @@ class AgentResponse(BaseModel):
     # {"fetched_at", "guardrails": [primary, *alternates]}
     guardrail_details: dict[str, Any] | None = None
     guardrail_supported: dict[str, bool] = Field(default_factory=lambda: {"enforce": False, "monitor": False})
+    # The prompt_cache block baked into AGENT_CONFIG_JSON, or None when off.
+    prompt_cache: dict[str, Any] | None = None
 
 
 class ConfigEntryResponse(BaseModel):
@@ -501,6 +510,8 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     ).filter(InvocationSession.agent_id == agent.id)
     total_input = base_q.with_entities(func.sum(Invocation.input_tokens)).scalar() or 0
     total_output = base_q.with_entities(func.sum(Invocation.output_tokens)).scalar() or 0
+    total_cache_read = base_q.with_entities(func.sum(Invocation.cache_read_input_tokens)).scalar() or 0
+    total_cache_write = base_q.with_entities(func.sum(Invocation.cache_write_input_tokens)).scalar() or 0
     total_est = base_q.with_entities(func.sum(Invocation.estimated_cost)).scalar() or 0.0
     total_idle_mem = base_q.with_entities(func.sum(Invocation.idle_memory_cost)).scalar() or 0.0
     total_stm = base_q.with_entities(func.sum(Invocation.stm_cost)).scalar() or 0.0
@@ -562,10 +573,15 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     result.guardrail_details = agent.get_guardrail_details() if guardrail_block else None
     result.guardrail_supported = supported_modes(agent.source, provider)
     result.guardrail_drift = compute_drift(db, agent.guardrail_selection, guardrail_block, agent.source, provider)
+    result.prompt_cache = prompt_cache_block_from_config_json(
+        next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
+    )
     if inv_count > 0 and grand_total > 0:
         result.cost_summary = {
             "total_input_tokens": total_input,
             "total_output_tokens": total_output,
+            "total_cache_read_input_tokens": total_cache_read,
+            "total_cache_write_input_tokens": total_cache_write,
             "total_model_cost": round(total_est, 6),
             "total_runtime_cost": round(rt_total, 6),
             "total_memory_cost": round(mem_total, 6),
@@ -672,6 +688,42 @@ def _resolve_guardrail_or_422(
     except GuardrailError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     return selection, block, details
+
+
+def _prompt_cache_block_or_422(request: AgentCreateRequest, source: str, provider: str | None) -> dict[str, Any] | None:
+    """The AGENT_CONFIG_JSON ``prompt_cache`` block for a request, or None.
+
+    Caching is placed by the agent runtimes' Bedrock model clients (Strands
+    ``CacheConfig``, LiteLLM cache points for ADK), so it is refused for
+    managed agents and other providers rather than silently doing nothing.
+    """
+    selection = request.prompt_cache
+    if selection is None or not selection.enabled:
+        return None
+    if source != "deploy":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Prompt caching is only available for custom agents",
+        )
+    if (provider or "bedrock").lower() != "bedrock":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Prompt caching is only available with the bedrock provider",
+        )
+    return {"enabled": True, "ttl": selection.ttl}
+
+
+def prompt_cache_block_from_config_json(config_json: str | None) -> dict[str, Any] | None:
+    """The enabled ``prompt_cache`` block of an AGENT_CONFIG_JSON value, or None."""
+    if not config_json:
+        return None
+    try:
+        block = json.loads(config_json).get("prompt_cache")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    if not isinstance(block, dict) or not block.get("enabled"):
+        return None
+    return {"enabled": True, "ttl": block.get("ttl") or "5m"}
 
 
 def _resolve_tags(
@@ -1314,6 +1366,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
             detail=f"Unsupported provider '{provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", provider, db)
+    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
     if provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -1605,6 +1658,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
         region=region,
         account_id=account_id,
         guardrail_block=guardrail_block,
+        prompt_cache_block=prompt_cache_block,
     )
 
     return response_data
@@ -1623,6 +1677,7 @@ def _deploy_agent_background(
     region: str,
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
+    prompt_cache_block: dict[str, Any] | None = None,
 ) -> None:
     """Background task that performs the actual deployment steps.
 
@@ -1924,6 +1979,7 @@ def _deploy_agent_background(
             "api_key_secret_arn": api_key_secret_arn,
             "integrations": integrations_config,
             "guardrail": guardrail_block,
+            "prompt_cache": prompt_cache_block,
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -2120,6 +2176,7 @@ def _update_deploy_agent_background(
     region: str,
     account_id: str,
     guardrail_block: dict[str, Any] | None = None,
+    prompt_cache_block: dict[str, Any] | None = None,
 ) -> None:
     """Background task that updates an existing deploy-type agent runtime in-place.
 
@@ -2304,6 +2361,7 @@ def _update_deploy_agent_background(
             "max_tokens": model_max_tokens,
             "integrations": integrations_config,
             "guardrail": guardrail_block,
+            "prompt_cache": prompt_cache_block,
         })
         env_vars = {
             "AGENT_CONFIG_JSON": config_json,
@@ -2461,6 +2519,7 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
             detail=f"Unsupported provider '{harness_provider}'. Must be one of: {sorted(SUPPORTED_PROVIDER_IDS)}"
         )
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", harness_provider, db)
+    _prompt_cache_block_or_422(request, "harness", harness_provider)
     if harness_provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -4105,6 +4164,7 @@ def redeploy_deploy_agent(
         )
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "deploy", request.provider, db)
+    prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", request.provider)
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4276,6 +4336,7 @@ def redeploy_deploy_agent(
         region=region,
         account_id=account_id,
         guardrail_block=guardrail_block,
+        prompt_cache_block=prompt_cache_block,
     )
 
     return _agent_response(agent, db)
@@ -4303,6 +4364,7 @@ def redeploy_harness_agent(
         )
     _require_enabled_models([request.model_id, *(request.allowed_model_ids or [])], db, keep=_current_model_ids(agent))
     guardrail_selection, guardrail_block, guardrail_details = _resolve_guardrail_or_422(request, "harness", request.provider, db)
+    _prompt_cache_block_or_422(request, "harness", request.provider)
 
     if not agent.harness_id:
         raise HTTPException(
@@ -4713,6 +4775,11 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
                     "stream_processing_mode", "redact_history", "allowed",
                 ) if k in block
             }}
+
+    # Prompt caching (issue #94), in the create/redeploy request's shape.
+    prompt_cache = agent_config.get("prompt_cache")
+    if isinstance(prompt_cache, dict) and prompt_cache.get("enabled"):
+        data["prompt_cache"] = {"enabled": True, "ttl": prompt_cache.get("ttl") or "5m"}
 
     if agent.network_mode and agent.network_mode != "PUBLIC":
         vpc_block: dict[str, Any] = {"mode": agent.network_mode}

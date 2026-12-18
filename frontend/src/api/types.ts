@@ -33,6 +33,8 @@ export interface AgentResponse {
   cost_summary: {
     total_input_tokens: number;
     total_output_tokens: number;
+    total_cache_read_input_tokens?: number;
+    total_cache_write_input_tokens?: number;
     total_model_cost: number;
     total_runtime_cost: number;
     total_memory_cost: number;
@@ -59,6 +61,15 @@ export interface AgentResponse {
   guardrail_supported: GuardrailSupport;
   /** GetGuardrail summary stored at the last deploy/update (or refresh) — rendering it never calls Bedrock. */
   guardrail_details?: GuardrailDetails | null;
+  /** Bedrock prompt caching baked in at the last deploy (issue #94); null = off. */
+  prompt_cache?: PromptCacheConfig | null;
+}
+
+export type PromptCacheTtl = "5m" | "1h";
+
+export interface PromptCacheConfig {
+  enabled: boolean;
+  ttl: PromptCacheTtl;
 }
 
 // Bedrock Guardrails (issue #17, CONTRACT 5)
@@ -304,6 +315,7 @@ export interface AgentDeployRequest {
   code_interpreter_role_id: number | null;
   tags?: Record<string, string>;
   guardrail?: GuardrailRequest | null;
+  prompt_cache?: PromptCacheConfig | null;
 }
 
 export interface AgentDeployMeta {
@@ -438,6 +450,10 @@ export interface InvocationResponse {
   response_text: string | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_write_input_tokens?: number | null;
+  model_calls?: number | null;
+  usage_source?: string | null;
   estimated_cost: number | null;
   compute_cost: number | null;
   compute_cpu_cost: number | null;
@@ -754,6 +770,10 @@ export interface SSESessionEnd {
   agent_start_time: number | null;
   input_tokens: number | null;
   output_tokens: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_write_input_tokens?: number | null;
+  model_calls?: number | null;
+  usage_source?: string | null;
   estimated_cost: number | null;
   compute_cost: number | null;
   compute_cpu_cost: number | null;
@@ -1166,6 +1186,8 @@ export interface AgentCostSummary {
   total_invocations: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cache_read_input_tokens?: number;
+  total_cache_write_input_tokens?: number;
   total_estimated_cost: number;
   total_compute_cpu_cost: number;
   total_compute_memory_cost: number;
@@ -1182,6 +1204,8 @@ export interface CostDashboardResponse {
   total_invocations: number;
   total_input_tokens: number;
   total_output_tokens: number;
+  total_cache_read_input_tokens?: number;
+  total_cache_write_input_tokens?: number;
   total_estimated_cost: number;
   total_compute_cpu_cost: number;
   total_compute_memory_cost: number;

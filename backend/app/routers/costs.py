@@ -30,6 +30,8 @@ _ZERO_COSTS: dict[str, Any] = {
     "total_invocations": 0,
     "total_input_tokens": 0,
     "total_output_tokens": 0,
+    "total_cache_read_input_tokens": 0,
+    "total_cache_write_input_tokens": 0,
     "total_estimated_cost": 0.0,
     "total_compute_cpu_cost": 0.0,
     "total_compute_memory_cost": 0.0,
@@ -124,12 +126,14 @@ def get_cost_dashboard(
 
         # Include agents even if they have zero invocations (show $0 costs)
         if inv_count == 0:
-            input_sum = output_sum = 0
+            input_sum = output_sum = cache_read_sum = cache_write_sum = 0
             est_cost = duration_ms_sum = idle_cpu = idle_mem = stm = ltm = 0.0
             rt_cpu = compute_mem = rt_mem = rt_total = mem_total = grand_total = 0.0
         else:
             input_sum = q.with_entities(func.sum(Invocation.input_tokens)).scalar() or 0
             output_sum = q.with_entities(func.sum(Invocation.output_tokens)).scalar() or 0
+            cache_read_sum = q.with_entities(func.sum(Invocation.cache_read_input_tokens)).scalar() or 0
+            cache_write_sum = q.with_entities(func.sum(Invocation.cache_write_input_tokens)).scalar() or 0
             est_cost = q.with_entities(func.sum(Invocation.estimated_cost)).scalar() or 0.0
             duration_ms_sum = q.with_entities(func.sum(Invocation.client_duration_ms)).scalar() or 0.0
             idle_cpu = q.with_entities(func.sum(Invocation.idle_cpu_cost)).scalar() or 0.0
@@ -156,6 +160,8 @@ def get_cost_dashboard(
             "total_invocations": inv_count,
             "total_input_tokens": input_sum,
             "total_output_tokens": output_sum,
+            "total_cache_read_input_tokens": cache_read_sum,
+            "total_cache_write_input_tokens": cache_write_sum,
             "total_estimated_cost": round(est_cost, 6),
             "total_compute_cpu_cost": round(rt_cpu, 6),
             "total_compute_memory_cost": round(compute_mem, 6),
@@ -181,6 +187,8 @@ def get_cost_dashboard(
         totals["total_invocations"] += inv_count
         totals["total_input_tokens"] += input_sum
         totals["total_output_tokens"] += output_sum
+        totals["total_cache_read_input_tokens"] += cache_read_sum
+        totals["total_cache_write_input_tokens"] += cache_write_sum
         totals["total_estimated_cost"] += est_cost
         totals["total_compute_cpu_cost"] += rt_cpu
         totals["total_compute_memory_cost"] += compute_mem

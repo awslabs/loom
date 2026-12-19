@@ -53,6 +53,38 @@ def _build_model_config(
     return {"bedrockModelConfig": cfg}
 
 
+# Harness tool types Loom builds server-side from the agent's own resources.
+SERVER_BUILT_TOOL_TYPES = ("agentcore_browser", "agentcore_code_interpreter")
+
+
+def with_server_built_tools(
+    invoke_tools: list[dict[str, Any]] | None, deploy_tools: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Add the agent's own browser and code interpreter to an invoke-time tool list.
+
+    InvokeHarness ``tools`` replaces the harness's configured tools for that
+    call rather than adding to them (checked live, December 2026). Loom sends
+    a list whenever the agent has MCP tools, so without this the model loses
+    the browser and code interpreter configured at deploy time. They come from
+    the stored ``deploy_tools`` and win over any same-named or same-typed
+    entry, so nothing else in the list can stand in for them. ``None`` (send
+    no list, use the harness's own tools) is returned unchanged.
+    """
+    if invoke_tools is None:
+        return None
+    server_built = [
+        json.loads(json.dumps(tool))
+        for tool in (deploy_tools or [])
+        if isinstance(tool, dict) and tool.get("type") in SERVER_BUILT_TOOL_TYPES
+    ]
+    names = {tool.get("name") for tool in server_built}
+    kept = [
+        tool for tool in invoke_tools
+        if isinstance(tool, dict) and tool.get("type") not in SERVER_BUILT_TOOL_TYPES and tool.get("name") not in names
+    ]
+    return kept + server_built
+
+
 def create_harness(
     name: str,
     execution_role_arn: str,

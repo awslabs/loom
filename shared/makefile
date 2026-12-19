@@ -1,5 +1,8 @@
 include etc/environment.sh
 
+# Browser permissions on agent roles (issue #97); off unless set.
+P_ENABLE_BROWSER ?= false
+
 # Guardrail stack defaults (issue #17) — used when etc/environment.sh predates
 # the guardrail block, so sam never receives empty template/stack arguments.
 P_GUARDRAIL_STACK ?= loom-guardrail
@@ -41,6 +44,7 @@ role.deploy:
 			pLogsRegion=$(P_LOGS_REGION) \
 			pMemoryArn=${P_MEMORY_ARN} \
 			pEnableCodeInterpreter=$(P_ENABLE_CODE_INTERPRETER) \
+			pEnableBrowser=$(P_ENABLE_BROWSER) \
 			pTagApplication=$(P_TAG_APPLICATION) \
 			pTagGroup=$(P_TAG_GROUP) \
 			pTagOwner=$(P_TAG_OWNER) \

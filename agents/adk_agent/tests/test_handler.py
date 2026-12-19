@@ -27,12 +27,12 @@ def _text_event(text: str, partial: bool = True, author: str = "loom_agent"):
     return event
 
 
-def _tool_use_event(name: str, call_id: str = "fc-1"):
+def _tool_use_event(name: str, call_id: str = "fc-1", partial: bool = False):
     event = MagicMock()
     event.error_message = None
     fc = types.FunctionCall(name=name, id=call_id, args={})
     event.content = types.Content(role="model", parts=[types.Part(function_call=fc)])
-    event.partial = False
+    event.partial = partial
     event.turn_complete = None
     return event
 
@@ -145,6 +145,17 @@ class TestRunTurn(unittest.IsolatedAsyncioTestCase):
     async def test_tool_use_yielded_as_dict(self) -> None:
         events = await self._collect([_tool_use_event("search_tool")])
         self.assertEqual(events, [{"tool_use": {"name": "search_tool", "id": "fc-1"}}])
+
+    async def test_streamed_tool_call_reported_once(self) -> None:
+        # SSE streaming sends a partial event per argument chunk before the
+        # final call; only the final one runs, so only it is reported.
+        partials = [_tool_use_event("browser_navigate", partial=True) for _ in range(6)]
+        events = await self._collect([*partials, _tool_use_event("browser_navigate")])
+        self.assertEqual(events, [{"tool_use": {"name": "browser_navigate", "id": "fc-1"}}])
+
+    async def test_partial_tool_call_alone_not_reported(self) -> None:
+        events = await self._collect([_tool_use_event("browser_navigate", partial=True)])
+        self.assertEqual(events, [])
 
     async def test_confirmation_request_yielded_as_interrupt(self) -> None:
         events = await self._collect([_confirmation_event("dangerous_tool", call_id="fc-99")])

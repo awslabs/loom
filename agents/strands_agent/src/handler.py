@@ -43,6 +43,7 @@ from mcp.types import ElicitResult
 from src.config import AgentConfig, GuardrailConfig, MCPServerConfig, AuthConfig, load_config
 from src.agent import _build_model, attach_mcp_tools, build_agent
 from src.integrations.approval import NON_INTERACTIVE_STATE_KEY, ApprovalHook
+from src.integrations.browser import release_browser_sessions
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
 from src.integrations.run_limits import RunLimiter, effective_limits
 from src.integrations.guardrails import (
@@ -469,6 +470,7 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
         async def _run_agent_task():
             leg_usage = LegUsage(agent)
             leg_usage_sent = False
+            result = None
             try:
                 with trace_invocation(invocation_id=session_id) as span:
                     span.set_attribute("agent.session_id", session_id)
@@ -544,6 +546,7 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 await queue.put({"_error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__})
             finally:
                 run_limiter.stop()
+                await asyncio.to_thread(release_browser_sessions, result)
                 # A failed leg reports the model calls it made, after its _error.
                 if not leg_usage_sent:
                     usage_event = leg_usage.event()
@@ -639,6 +642,7 @@ async def invoke(payload: dict[str, Any]) -> AsyncGenerator[Any, None]:
                 yield f"\n\nError: {detail}"
             finally:
                 run_limiter.stop()
+                await asyncio.to_thread(release_browser_sessions, result)
             if not leg_usage_sent:
                 # A failed leg still reports the model calls it made.
                 usage_event = leg_usage.event()
@@ -787,6 +791,8 @@ async def ws_invoke(websocket, context) -> None:
                 finally:
                     ws_limiter.stop()
                     agent.state.delete(NON_INTERACTIVE_STATE_KEY)
+                    # This channel never pauses for approval, so always stop.
+                    release_browser_sessions()
                 run_state["stopped"] = _guardrail_stopped(result)
                 return str(result)
 

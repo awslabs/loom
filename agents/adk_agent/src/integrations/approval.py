@@ -55,6 +55,7 @@ def _load_policies() -> list[dict[str, Any]]:
 
 
 _CODE_INTERPRETER = "code_interpreter"
+_BROWSER = "browser"
 
 
 def _match_names(tool_name: str) -> list[str]:
@@ -67,9 +68,12 @@ def _match_names(tool_name: str) -> list[str]:
     Each ``code_interpreter_*`` call now also answers to ``code_interpreter``,
     the same pairing the Strands agent applies in the other direction. This
     only ever adds names, so it can only make a rule match more calls.
+    The browser tools (``browser_navigate``, ``browser_click``, ...) answer
+    to ``browser`` the same way.
     """
-    if tool_name.startswith(f"{_CODE_INTERPRETER}_"):
-        return [tool_name, _CODE_INTERPRETER]
+    for group in (_CODE_INTERPRETER, _BROWSER):
+        if tool_name.startswith(f"{group}_"):
+            return [tool_name, group]
     return [tool_name]
 
 

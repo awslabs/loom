@@ -11,8 +11,8 @@ Parameters:
     Description: Sanitized agent name (underscores replaced with hyphens) for role naming
   pBedrockModelArns:
     Type: CommaDelimitedList
-    Description: Comma-separated list of Bedrock model ARNs (inference profiles and foundation models)
-    Default: "arn:aws:bedrock:*:546275881527:inference-profile/*,arn:aws:bedrock:*::foundation-model/*"
+    Description: Comma-separated list of Bedrock model ARNs (inference profiles and foundation models). Leave empty for this account's inference profiles and all foundation models.
+    Default: ""
   pAgentCoreRegions:
     Type: String
     Description: Region pattern for AgentCore resources (e.g. us-east-1 or *)
@@ -32,6 +32,13 @@ Parameters:
     AllowedValues:
       - "true"
       - "false"
+  pEnableBrowser:
+    Type: String
+    Description: Set to "true" to include AgentCore Browser session permissions (issue #97)
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
   pTagApplication:
     Type: String
     Description: Value for the loom:application tag
@@ -44,7 +51,9 @@ Parameters:
 
 Conditions:
   IncludeMemoryPolicy: !Not [!Equals [!Ref pMemoryArn, ""]]
+  UseDefaultModelArns: !Equals [!Join ["", !Ref pBedrockModelArns], ""]
   IncludeCodeInterpreterPolicy: !Equals [!Ref pEnableCodeInterpreter, "true"]
+  IncludeBrowserPolicy: !Equals [!Ref pEnableBrowser, "true"]
 
 Resources:
   AgentRole:
@@ -78,7 +87,13 @@ Resources:
                 Action:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
-                Resource: !Ref pBedrockModelArns
+                # Built from the deploying account, so no account ID is written
+                # into the template.
+                Resource: !If
+                  - UseDefaultModelArns
+                  - - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
+                    - "arn:aws:bedrock:*::foundation-model/*"
+                  - !Ref pBedrockModelArns
               # Bedrock Guardrails (issue #17): required both for inline
               # guardrailConfig on Converse/InvokeModel (enforce mode) and for
               # the standalone ApplyGuardrail API (monitor mode). Guardrails
@@ -234,6 +249,31 @@ Resources:
                     - !Sub "arn:aws:bedrock-agentcore:${pAgentCoreRegions}:aws:code-interpreter/*"
                     - !Sub "arn:aws:bedrock-agentcore:${pAgentCoreRegions}:${AWS::AccountId}:code-interpreter/*"
                     - !Sub "arn:aws:bedrock-agentcore:${pAgentCoreRegions}:${AWS::AccountId}:code-interpreter-custom/loom_ci_${pAgentName}_*"
+          - !Ref AWS::NoValue
+        - !If
+          - IncludeBrowserPolicy
+          - PolicyName: browser
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                # Session actions only: the backend creates and deletes each
+                # agent's browser with its own credentials. Scoped to this
+                # role's agent-name prefix (Loom names browsers
+                # loom_br_<agent>_<hex>), so a runtime can't open sessions on,
+                # or stop the sessions of, another prefix's browser. Live view
+                # isn't granted: Loom doesn't use it.
+                - Effect: Allow
+                  Action:
+                    - bedrock-agentcore:GetBrowser
+                    - bedrock-agentcore:StartBrowserSession
+                    - bedrock-agentcore:StopBrowserSession
+                    - bedrock-agentcore:GetBrowserSession
+                    - bedrock-agentcore:ListBrowserSessions
+                    - bedrock-agentcore:UpdateBrowserStream
+                    - bedrock-agentcore:ConnectBrowserAutomationStream
+                    - bedrock-agentcore:InvokeBrowser
+                  Resource:
+                    - !Sub "arn:aws:bedrock-agentcore:${pAgentCoreRegions}:${AWS::AccountId}:browser-custom/loom_br_${pAgentName}_*"
           - !Ref AWS::NoValue
 
 Outputs:

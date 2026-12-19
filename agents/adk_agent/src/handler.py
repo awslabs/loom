@@ -39,6 +39,7 @@ looking up its function-call id from that same session's event history — a
 fresh session per invocation would have no pending call to resolve against.
 """
 
+import asyncio
 import dataclasses
 import logging
 import os
@@ -58,6 +59,7 @@ from google.genai import types
 
 from src.agent import build_agent, build_model
 from src.config import AgentConfig, GuardrailConfig, load_config
+from src.integrations.browser import release_browser_sessions
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools
 from src.integrations.tool_input_display import format_tool_input
 from src.integrations.usage import LegUsage
@@ -363,8 +365,13 @@ async def _run_turn(
 
                 tool_use = _extract_tool_use(event.content)
                 if tool_use:
-                    logger.info("Tool call detected: %s", tool_use["name"])
-                    yield {"tool_use": tool_use}
+                    # With SSE streaming, LiteLlm sends a partial event for
+                    # each chunk of a call's arguments, and those calls never
+                    # run. Only the final event's call does, so only it is
+                    # reported: one tool_use per call.
+                    if not event.partial:
+                        logger.info("Tool call detected: %s", tool_use["name"])
+                        yield {"tool_use": tool_use}
                     continue
 
                 text = _extract_text(event.content)
@@ -414,6 +421,10 @@ async def _run_turn(
         for confirmation in confirmations:
             yield {"interrupt": {"stopReason": "interrupt", "interrupts": [confirmation]}}
     finally:
+        # Stop the browser session unless the turn paused for an approval,
+        # so the page is still open when the approved call resumes.
+        if not confirmations:
+            await asyncio.to_thread(release_browser_sessions)
         try:
             current_limiter.reset(limiter_token)
         except ValueError:

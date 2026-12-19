@@ -228,6 +228,8 @@ class AgentCreateRequest(BaseModel):
     code_interpreter_region: str = Field(default="", description="AWS region for Code Interpreter (empty = agent region)")
     code_interpreter_network_mode: str = Field(default="SANDBOX", description="Code Interpreter network mode: PUBLIC, SANDBOX, or VPC")
     code_interpreter_role_id: int | None = Field(None, description="Managed role ID for Code Interpreter execution role")
+    browser_enabled: bool = Field(default=False, description="Enable the AgentCore Browser tool (issue #97); Loom creates the agent's own browser")
+    browser_network_mode: Literal["PUBLIC", "VPC"] = Field(default="PUBLIC", description="Browser network mode; VPC runs it in the agent's subnets and security groups")
     tags: dict[str, str] | None = Field(None, description="Build-time tag values")
     # Harness-specific fields
     harness_tools: list[dict[str, Any]] | None = Field(None, description="Harness tool configurations")
@@ -285,6 +287,8 @@ class AgentResponse(BaseModel):
     a2a_names: list[str] = []
     code_interpreter_id: str | None = None
     code_interpreter_status: str | None = None
+    browser_id: str | None = None
+    browser_enabled: bool = False
     status_reason: str | None = None
     # Guardrails (issue #17): `guardrail` is what was baked into the agent at
     # its last deploy; drift means an inheriting agent is behind the default.
@@ -751,6 +755,7 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
     result.prompt_cache = prompt_cache_block_from_config_json(
         next((e.value for e in agent.config_entries if e.key == "AGENT_CONFIG_JSON"), None)
     )
+    result.browser_enabled = bool(agent.browser_id)
     stored_config = _stored_agent_config(agent)
     if agent.source in ("deploy", "harness") and stored_config:
         result.run_limits = ceilings_from_config(stored_config).to_dict()
@@ -1633,6 +1638,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
     prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
     run_limits_block = _run_limits_or_422(request).to_dict()
     _allowed_tools_or_422(request, "deploy")
+    _browser_or_422(request)
     if provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -2195,6 +2201,20 @@ def _deploy_agent_background(
                 if ci_executor is not None:
                     ci_executor.shutdown(wait=False)
 
+        if request.browser_enabled:
+            agent.deployment_status = "creating_browser"
+            db.commit()
+            try:
+                browser_id, _browser_arn = _sync_browser_resource(agent, db, region, _browser_spec(request, db))
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status = "FAILED"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for agent %s: %s", agent.id, e)
+                return
+            integrations_config["browser"] = _browser_integration(browser_id, region, request.browser_network_mode)
+
         agent.deployment_status = "building_artifact"
         db.commit()
 
@@ -2589,6 +2609,20 @@ def _update_deploy_agent_background(
                     ci_config["execution_role_arn"] = ci_role.role_arn
             integrations_config["code_interpreter"] = ci_config
 
+        if request.browser_enabled or agent.browser_id:
+            try:
+                browser_id, _browser_arn = _sync_browser_resource(
+                    agent, db, region, _browser_spec(request, db, _stored_agent_config(agent)),
+                )
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for agent %s: %s", agent.id, e)
+                return
+            if browser_id:
+                integrations_config["browser"] = _browser_integration(browser_id, region, request.browser_network_mode)
+
         # --- Step 2: Rebuild artifact ---
         agent.deployment_status = "building_artifact"
         db.commit()
@@ -2775,6 +2809,7 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
     _prompt_cache_block_or_422(request, "harness", harness_provider)
     harness_run_limits = _run_limits_or_422(request)
     harness_allowed_tools = _allowed_tools_or_422(request, "harness")
+    _browser_or_422(request)
     if harness_provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -3021,6 +3056,7 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         provider=harness_provider,
         base_url=request.base_url,
         guardrail_block=guardrail_block,
+        browser_spec=_browser_spec(request, db),
     )
 
     return response_data
@@ -3061,6 +3097,7 @@ def _deploy_harness_background(
     guardrail_block: dict[str, Any] | None = None,
     run_limits: RunLimits | None = None,
     allowed_tools: list[str] | None = None,
+    browser_spec: dict[str, Any] | None = None,
 ) -> None:
     """Background task that creates credential providers and the harness in AWS."""
     db = SessionLocal()
@@ -3239,6 +3276,24 @@ def _deploy_harness_background(
                 "config": {"agentCoreCodeInterpreter": {"codeInterpreterArn": ci_arn}},
             })
 
+        # The agent's own browser (issue #97); see app/services/browser.py.
+        browser_integration: dict[str, Any] | None = None
+        if browser_spec:
+            agent.deployment_status = "creating_browser"
+            db.commit()
+            try:
+                browser_id, browser_arn = _sync_browser_resource(agent, db, region, browser_spec)
+            except Exception as e:
+                agent.status = "FAILED"
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for harness agent %s: %s", agent_id, e)
+                return
+            from app.services.browser import harness_browser_tool
+            harness_tools.append(harness_browser_tool(browser_arn))
+            browser_integration = _browser_integration(browser_id, region, browser_spec["network_mode"])
+
         agent.deployment_status = "deploying"
         db.commit()
 
@@ -3294,6 +3349,7 @@ def _deploy_harness_background(
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
                 "memory": {"enabled": len(memory_configs) > 0, "resources": memory_configs},
+                **({"browser": browser_integration} if browser_integration else {}),
             },
             "guardrail": guardrail_block,
         })
@@ -3452,6 +3508,7 @@ def _update_harness_background(
     guardrail_block: dict[str, Any] | None = None,
     run_limits: RunLimits | None = None,
     allowed_tools: list[str] | None = None,
+    browser_spec: dict[str, Any] | None = None,
 ) -> None:
     """Background task that updates an existing harness via UpdateHarness API."""
     db = SessionLocal()
@@ -3600,6 +3657,21 @@ def _update_harness_background(
                 "config": {"agentCoreCodeInterpreter": {"codeInterpreterArn": update_ci_arn}},
             })
 
+        browser_integration: dict[str, Any] | None = None
+        if browser_spec or agent.browser_id:
+            try:
+                browser_id, browser_arn = _sync_browser_resource(agent, db, region, browser_spec)
+            except Exception as e:
+                agent.deployment_status = "failed"
+                agent.status_reason = caller_error_detail(e, "Browser creation failed", logger)[:1000]
+                db.commit()
+                logger.error("Failed to create browser for harness update %s: %s", agent_id, e)
+                return
+            if browser_id and browser_arn and browser_spec:
+                from app.services.browser import harness_browser_tool
+                harness_tools.append(harness_browser_tool(browser_arn))
+                browser_integration = _browser_integration(browser_id, region, browser_spec["network_mode"])
+
         config_json = json.dumps({
             "system_prompt": system_prompt,
             "model_id": model_id,
@@ -3619,6 +3691,7 @@ def _update_harness_background(
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
                 "memory": {"enabled": len(memory_configs) > 0, "resources": memory_configs},
+                **({"browser": browser_integration} if browser_integration else {}),
             },
             "guardrail": guardrail_block,
         })
@@ -3765,6 +3838,98 @@ def _register_agent_in_registry_background(agent_id: int) -> None:
             db.commit()
     finally:
         db.close()
+
+
+def _stored_browser_network_mode(stored_config: dict[str, Any]) -> str | None:
+    block = (stored_config.get("integrations") or {}).get("browser")
+    mode = block.get("network_mode") if isinstance(block, dict) else None
+    return mode if isinstance(mode, str) else None
+
+
+def _redeploy_browser_request(request: AgentCreateRequest, agent: Agent, stored_config: dict[str, Any]) -> None:
+    """Keep the agent's browser on a redeploy that doesn't mention it.
+
+    ``browser_enabled`` defaults to False, so without this a redeploy that
+    omits it would delete the browser; ``browser_enabled: false`` does that
+    explicitly.
+    """
+    if "browser_enabled" not in request.model_fields_set:
+        request.browser_enabled = bool(agent.browser_id)
+    if "browser_network_mode" not in request.model_fields_set:
+        request.browser_network_mode = _stored_browser_network_mode(stored_config) or "PUBLIC"
+
+
+def _browser_or_422(request: AgentCreateRequest) -> None:
+    """Reject a browser request the agent's network can't support.
+
+    A VPC browser runs in the agent's own subnets and security groups, so the
+    agent itself must be deployed into a VPC.
+    """
+    if request.browser_enabled and request.browser_network_mode == "VPC" and not (
+        request.network_mode == "VPC" and request.vpc_config_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="browser_network_mode VPC needs the agent deployed with network_mode VPC and a vpc_config_id",
+        )
+
+
+def _browser_spec(
+    request: AgentCreateRequest, db: Session, stored_config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """What browser the request asks for, or None for no browser.
+
+    Resolved in the request's own session, so a background task gets plain
+    values: the network mode, for VPC the agent's subnets and groups, and on
+    a redeploy the network mode the current browser was created with (the
+    harness update endpoint replaces the stored config before its task runs).
+    """
+    if not request.browser_enabled:
+        return None
+    spec: dict[str, Any] = {
+        "network_mode": request.browser_network_mode, "subnet_ids": None, "security_group_ids": None,
+        "previous_network_mode": _stored_browser_network_mode(stored_config or {}),
+    }
+    if request.browser_network_mode == "VPC":
+        vpc_cfg = db.query(VpcConfig).filter(VpcConfig.id == request.vpc_config_id).first()
+        if vpc_cfg:
+            spec["subnet_ids"], spec["security_group_ids"] = vpc_cfg.get_subnet_ids(), vpc_cfg.get_sg_ids()
+    return spec
+
+
+def _sync_browser_resource(
+    agent: Agent, db: Session, region: str, spec: dict[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Create, keep or delete the agent's browser to match ``spec``.
+
+    Returns ``(browser_id, browser_arn)``, both None when the browser is off.
+    An existing browser is kept when its network mode is unchanged; otherwise
+    it is replaced. Raises if a needed browser can't be created.
+    """
+    from app.services import browser as browser_service
+
+    existing = agent.browser_id
+    if existing and (spec is None or spec.get("previous_network_mode") != spec["network_mode"]):
+        browser_service.delete_browser(existing, region)
+        agent.browser_id = None
+        db.commit()
+        existing = None
+    if spec is None:
+        return None, None
+    if existing:
+        return existing, browser_service.browser_arn(existing, region)
+    browser_id, browser_arn = browser_service.create_browser(
+        agent.name, region, spec["network_mode"], spec["subnet_ids"], spec["security_group_ids"],
+        agent.get_tags() or None,
+    )
+    agent.browser_id = browser_id
+    db.commit()
+    return browser_id, browser_arn
+
+
+def _browser_integration(browser_id: str, region: str, network_mode: str) -> dict[str, Any]:
+    """The ``integrations.browser`` block a Custom Agent reads."""
+    return {"enabled": True, "identifier": browser_id, "region": region, "network_mode": network_mode}
 
 
 def _new_code_interpreter_name(agent_name: str) -> str:
@@ -4179,6 +4344,19 @@ def delete_agent(
     if _ci_id and _ci_region:
         _delete_code_interpreter(_ci_id, _ci_region)
 
+    # The agent's own browser, by the id recorded when it was created; its
+    # open sessions are stopped first.
+    if agent.browser_id:
+        from app.services.browser import delete_browser
+        _browser_region = _region
+        try:
+            browser_block = json.loads(config_map.get("AGENT_CONFIG_JSON") or "{}").get("integrations", {}).get("browser")
+            if isinstance(browser_block, dict) and browser_block.get("region"):
+                _browser_region = browser_block["region"]
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+        delete_browser(agent.browser_id, _browser_region)
+
     # Clean up credential providers
     for cp_name in cp_names:
         try:
@@ -4441,6 +4619,8 @@ def redeploy_deploy_agent(
     prompt_cache_block = _prompt_cache_block_or_422(request, "deploy", provider)
     run_limits_block = _redeploy_run_limits(request, stored_config).to_dict()
     _allowed_tools_or_422(request, "deploy")
+    _redeploy_browser_request(request, agent, stored_config)
+    _browser_or_422(request)
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4647,6 +4827,8 @@ def redeploy_harness_agent(
     stored_harness_config = _stored_agent_config(agent)
     harness_run_limits = _redeploy_run_limits(request, stored_harness_config)
     harness_allowed_tools = _redeploy_allowed_tools(request, "harness", stored_harness_config)
+    _redeploy_browser_request(request, agent, stored_harness_config)
+    _browser_or_422(request)
 
     if not agent.harness_id:
         raise HTTPException(
@@ -4894,6 +5076,7 @@ def redeploy_harness_agent(
         litellm_cp_name=litellm_cp_name,
         litellm_cp_arn=litellm_cp_arn,
         guardrail_block=guardrail_block,
+        browser_spec=_browser_spec(request, db, stored_harness_config),
     )
 
     return _agent_response(agent, db)
@@ -5170,6 +5353,9 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
             else:
                 ci_export["role"] = role_arn
         data["code_interpreter"] = ci_export
+    browser_cfg = integrations.get("browser")
+    if agent.browser_id and isinstance(browser_cfg, dict):
+        data["browser"] = {"enabled": True, "network_mode": browser_cfg.get("network_mode") or "PUBLIC"}
 
     skill_integrations = db.query(Integration).filter(
         Integration.agent_id == agent_id,

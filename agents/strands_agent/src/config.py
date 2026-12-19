@@ -72,6 +72,20 @@ class CodeInterpreterConfig:
 
 
 @dataclass
+class BrowserConfig:
+    """Configuration for the AgentCore Browser integration.
+
+    ``identifier`` is the agent's own browser resource, which Loom creates at
+    deploy time; empty means the AWS-managed ``aws.browser.v1``.
+    """
+
+    enabled: bool = False
+    region: str = ""
+    identifier: str = ""
+    session_timeout_seconds: int = 0
+
+
+@dataclass
 class IntegrationsConfig:
     """Configuration for all integrations."""
 
@@ -79,6 +93,7 @@ class IntegrationsConfig:
     a2a_agents: list[A2AAgentConfig] = field(default_factory=list)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     code_interpreter: CodeInterpreterConfig = field(default_factory=CodeInterpreterConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
 
 
 @dataclass
@@ -252,11 +267,19 @@ def _parse_a2a_agents(data: list[dict]) -> list[A2AAgentConfig]:
     return agents
 
 
+def _positive_int(value: object) -> int:
+    """``value`` as a positive int, or 0 when it isn't one."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
 def _parse_integrations(data: Optional[dict]) -> IntegrationsConfig:
     """Parse integrations configuration from a dictionary."""
     if data is None:
         return IntegrationsConfig()
     ci_data = data.get("code_interpreter", {})
+    browser_data = data.get("browser") or {}
     return IntegrationsConfig(
         mcp_servers=_parse_mcp_servers(data.get("mcp_servers", [])),
         a2a_agents=_parse_a2a_agents(data.get("a2a_agents", [])),
@@ -275,6 +298,12 @@ def _parse_integrations(data: Optional[dict]) -> IntegrationsConfig:
             enabled=ci_data.get("enabled", False),
             region=ci_data.get("region", ""),
             identifier=ci_data.get("identifier", ""),
+        ),
+        browser=BrowserConfig(
+            enabled=bool(browser_data.get("enabled", False)),
+            region=browser_data.get("region", "") or "",
+            identifier=browser_data.get("identifier", "") or "",
+            session_timeout_seconds=_positive_int(browser_data.get("session_timeout_seconds")),
         ),
     )
 

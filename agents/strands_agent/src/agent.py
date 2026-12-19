@@ -13,6 +13,7 @@ from strands.models.litellm import LiteLLMModel
 
 from src.config import AgentConfig, MCPServerConfig
 from src.integrations.approval import ApprovalHook
+from src.integrations.browser import build_browser_tools
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools, build_code_interpreter_tools
 from src.integrations.guardrails import enforce_applies
 from src.integrations.mcp_client import build_mcp_clients, create_mcp_clients, has_oauth2_servers, _install_logging_callback, TokenInfoHook
@@ -174,6 +175,13 @@ def build_agent(
         ci_tools, ci = build_code_interpreter_tools(config.integrations.code_interpreter)
         tools.extend(ci_tools)
         logger.info("Loaded %d Code Interpreter tool(s) (region=%s)", len(ci_tools), ci.region)
+
+    # Browser tools (AgentCore Browser; see integrations/browser.py). The
+    # handler stops their session at the end of each invocation.
+    if config.integrations.browser.enabled:
+        browser_tools, browser = build_browser_tools(config.integrations.browser)
+        tools.extend(browser_tools)
+        logger.info("Loaded %d browser tool(s) (browser=%s)", len(browser_tools), browser.identifier)
 
     # Approval hook (HITL Method 1) — policies injected at invocation time
     approval_hook = ApprovalHook(agent_tags=config.tags if hasattr(config, "tags") else None)

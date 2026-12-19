@@ -24,6 +24,7 @@ strands_agent/
 │   │   ├── a2a_client.py   # A2A agent client vending
 │   │   ├── approval.py     # Human-in-the-loop approval hook
 │   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
+│   │   ├── browser.py           # AgentCore Browser tools
 │   │   ├── code_interpreter.py  # AgentCore Code Interpreter tools
 │   │   └── memory.py       # AgentCore Memory hooks
 │   └── telemetry.py        # OTEL instrumentation setup
@@ -93,6 +94,12 @@ The agent reads configuration from one of two sources (checked in order):
       "enabled": true,
       "region": "us-west-2",
       "identifier": ""
+    },
+    "browser": {
+      "enabled": true,
+      "region": "us-east-1",
+      "identifier": "loom_br_my_agent_EXAMPLE",
+      "network_mode": "PUBLIC"
     }
   }
 }
@@ -201,6 +208,32 @@ Agent-to-agent (A2A) communication uses the Strands SDK `A2AAgent` class. Each e
 - **Salesforce Agentforce support** — detects Salesforce URLs and uses `/v1/card` for Agent Card endpoint instead of `/.well-known/agent.json`. Trusts the card's declared RPC URL (does not override with the configured endpoint) since Salesforce RPC URLs differ from base URLs.
 
 **Authentication flow:** The `_OAuth2Auth` httpx handler (shared with MCP clients) exchanges the ephemeral container workload token for a downstream OAuth2 access token via the AgentCore Identity service credential provider.
+
+### Browser
+
+When enabled (`integrations.browser`), the agent can open and read web pages in a remote AgentCore Browser session (issue #97). The browser runs in AWS, not in the agent's container.
+
+**Configuration fields** (the backend writes them at deploy time):
+- `enabled` (bool) — Toggle the integration on/off.
+- `identifier` (string) — The agent's own browser resource, which the backend creates at deploy time and deletes with the agent. Empty uses the AWS-managed `aws.browser.v1`.
+- `region` (string, optional) — Defaults to the agent's region.
+- `session_timeout_seconds` (int, optional) — Upper bound on a session the agent fails to stop. Default 900.
+
+**Tools** (`src/integrations/browser.py`): `browser_navigate(url)`, `browser_get_text(selector="")`, `browser_click(selector)`, `browser_type(selector, text, submit=False)` and `browser_screenshot()`. The ADK agent has the same names and parameters, and a test checks that the two modules' session code is identical.
+
+**How it works:**
+1. The tools use `bedrock_agentcore`'s `BrowserClient` to start and stop sessions and to sign the WebSocket, and drive the page with a small Chrome DevTools Protocol client over `websockets`. Both packages are already dependencies of `bedrock-agentcore`, so the browser adds none. `strands-agents-tools` is deprecated (#137) and isn't used.
+2. A session starts on the first browser call of an invocation, and the handler stops it when the invocation ends (`release_browser_sessions`). AgentCore's own `close` action doesn't stop a session, so the agent stops what it starts. A run that pauses for a tool approval keeps its session, so the page is still open when the approved call resumes.
+3. Pages don't carry over between invocations. The first browser call of a later invocation tells the model it has a new session. A session that drops mid-invocation is replaced once, with a note that the page is gone.
+4. Screenshots go back to the model as PNG images, not file paths.
+
+**Limits:** only `http://` and `https://` URLs can be opened. Page text is capped at 20,000 characters per call. Selectors and typed text reach the page as JSON string literals, never as script source.
+
+**Approval policies:** a rule naming `browser` gates all five tools; a rule can also name one, such as `browser_type`.
+
+**IAM permissions:** the agent role needs browser session actions on its own browser. `shared/iac/role.yaml` grants them when deployed with `pEnableBrowser=true` (`P_ENABLE_BROWSER` in `shared/etc/environment.sh`), scoped to `browser-custom/loom_br_<agent>_*`.
+
+**Security:** a web page can contain text written to steer the agent, and the browser gives the agent a way to send data to any site it can reach. Turn the browser on only for agents that need it. In VPC mode the browser runs in the agent's subnets and security groups and can reach whatever they can, including internal endpoints.
 
 ### AgentCore Memory
 

@@ -54,6 +54,8 @@ export interface AgentResponse {
   code_interpreter_id?: string | null;
   browser_id?: string | null;
   browser_enabled?: boolean;
+  /** Managed agents: callers may add their own inline functions to a run (issue #97). */
+  caller_tools_enabled?: boolean;
   code_interpreter_status?: string | null;
   vpc_config_id: number | null;
   status_reason?: string | null;
@@ -294,6 +296,8 @@ export interface AgentHarnessDeployRequest {
   browser_enabled?: boolean;
   /** VPC needs the agent itself deployed into a VPC. */
   browser_network_mode?: BrowserNetworkMode;
+  /** Let callers add their own inline functions to a run and answer them (issue #97). */
+  caller_tools_enabled?: boolean;
   guardrail?: GuardrailRequest | null;
 }
 

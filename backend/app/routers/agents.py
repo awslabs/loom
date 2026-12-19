@@ -81,6 +81,7 @@ from app.services.harness import (
     delete_harness as delete_harness_api,
 )
 from app.services.secrets import store_secret, get_secret, delete_secret
+from app.services.caller_tools import caller_tools_enabled
 from app.services.run_limits import (
     CONFIRMATION_TOOL,
     RunLimits,
@@ -240,6 +241,7 @@ class AgentCreateRequest(BaseModel):
     prompt_cache: PromptCacheSelection | None = Field(None, description="Bedrock prompt caching (custom agents, bedrock provider)")
     run_limits: RunLimitsSelection | None = Field(None, description="Per-run ceilings a caller can only lower (issue #97)")
     allowed_tools: list[str] | None = Field(None, description="Managed agents only: harness allowedTools (tool names or '*', '@builtin', '@server', '@server/tool'); omit for all tools")
+    caller_tools_enabled: bool = Field(default=False, description="Managed agents only: let callers add their own inline functions to a run (issue #97)")
 
 
 class AgentResponse(BaseModel):
@@ -289,6 +291,7 @@ class AgentResponse(BaseModel):
     code_interpreter_status: str | None = None
     browser_id: str | None = None
     browser_enabled: bool = False
+    caller_tools_enabled: bool = False
     status_reason: str | None = None
     # Guardrails (issue #17): `guardrail` is what was baked into the agent at
     # its last deploy; drift means an inheriting agent is behind the default.
@@ -761,6 +764,7 @@ def _agent_response(agent: Agent, db: Session) -> AgentResponse:
         result.run_limits = ceilings_from_config(stored_config).to_dict()
         stored_tools = stored_config.get("allowed_tools")
         result.allowed_tools = stored_tools if agent.source == "harness" and isinstance(stored_tools, list) else None
+        result.caller_tools_enabled = agent.source == "harness" and caller_tools_enabled(stored_config)
     if inv_count > 0 and grand_total > 0:
         result.cost_summary = {
             "total_input_tokens": total_input,
@@ -1639,6 +1643,7 @@ def _deploy_agent(request: AgentCreateRequest, db: Session, background_tasks: Ba
     run_limits_block = _run_limits_or_422(request).to_dict()
     _allowed_tools_or_422(request, "deploy")
     _browser_or_422(request)
+    _caller_tools_or_400(request, "deploy")
     if provider == "litellm":
         from app.services.litellm import get_agent_base_url
         if not get_agent_base_url(db) and not os.getenv("LOOM_LITELLM_PROXY_BASE_URL"):
@@ -3057,6 +3062,7 @@ def _deploy_harness(request: AgentCreateRequest, db: Session, background_tasks: 
         base_url=request.base_url,
         guardrail_block=guardrail_block,
         browser_spec=_browser_spec(request, db),
+        caller_tools_enabled=request.caller_tools_enabled,
     )
 
     return response_data
@@ -3098,6 +3104,7 @@ def _deploy_harness_background(
     run_limits: RunLimits | None = None,
     allowed_tools: list[str] | None = None,
     browser_spec: dict[str, Any] | None = None,
+    caller_tools_enabled: bool = False,
 ) -> None:
     """Background task that creates credential providers and the harness in AWS."""
     db = SessionLocal()
@@ -3345,6 +3352,7 @@ def _deploy_harness_background(
             },
             "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
             "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
+            "caller_tools": {"enabled": bool(caller_tools_enabled)},
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
@@ -3509,6 +3517,7 @@ def _update_harness_background(
     run_limits: RunLimits | None = None,
     allowed_tools: list[str] | None = None,
     browser_spec: dict[str, Any] | None = None,
+    caller_tools_enabled: bool = False,
 ) -> None:
     """Background task that updates an existing harness via UpdateHarness API."""
     db = SessionLocal()
@@ -3687,6 +3696,7 @@ def _update_harness_background(
             },
             "run_limits": (run_limits or resolve_ceilings(None)).to_dict(),
             "allowed_tools": _harness_allowed_tools(allowed_tools, harness_tools),
+            "caller_tools": {"enabled": bool(caller_tools_enabled)},
             "integrations": {
                 "mcp_servers": mcp_server_configs,
                 "a2a_agents": [],
@@ -3844,6 +3854,21 @@ def _stored_browser_network_mode(stored_config: dict[str, Any]) -> str | None:
     block = (stored_config.get("integrations") or {}).get("browser")
     mode = block.get("network_mode") if isinstance(block, dict) else None
     return mode if isinstance(mode, str) else None
+
+
+def _caller_tools_or_400(request: AgentCreateRequest, source: str) -> None:
+    """Caller-defined inline functions are a managed-agent feature (issue #97)."""
+    if request.caller_tools_enabled and source != "harness":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="caller_tools_enabled is only available for managed agents",
+        )
+
+
+def _redeploy_caller_tools(request: AgentCreateRequest, stored_config: dict[str, Any]) -> None:
+    """Keep the owner's caller-tools setting on a redeploy that doesn't mention it."""
+    if "caller_tools_enabled" not in request.model_fields_set:
+        request.caller_tools_enabled = caller_tools_enabled(stored_config)
 
 
 def _redeploy_browser_request(request: AgentCreateRequest, agent: Agent, stored_config: dict[str, Any]) -> None:
@@ -4621,6 +4646,7 @@ def redeploy_deploy_agent(
     _allowed_tools_or_422(request, "deploy")
     _redeploy_browser_request(request, agent, stored_config)
     _browser_or_422(request)
+    _caller_tools_or_400(request, "deploy")
 
     if not agent.runtime_id:
         raise HTTPException(
@@ -4829,6 +4855,7 @@ def redeploy_harness_agent(
     harness_allowed_tools = _redeploy_allowed_tools(request, "harness", stored_harness_config)
     _redeploy_browser_request(request, agent, stored_harness_config)
     _browser_or_422(request)
+    _redeploy_caller_tools(request, stored_harness_config)
 
     if not agent.harness_id:
         raise HTTPException(
@@ -5077,6 +5104,7 @@ def redeploy_harness_agent(
         litellm_cp_arn=litellm_cp_arn,
         guardrail_block=guardrail_block,
         browser_spec=_browser_spec(request, db, stored_harness_config),
+        caller_tools_enabled=request.caller_tools_enabled,
     )
 
     return _agent_response(agent, db)
@@ -5308,6 +5336,8 @@ def export_agent(agent_id: int, user: UserInfo = Depends(require_scopes("admin:w
         max_tokens = agent_config.get("max_tokens") or agent_config.get("harness", {}).get("max_tokens")
         if max_tokens:
             data["max_tokens"] = max_tokens
+        if caller_tools_enabled(agent_config):
+            data["caller_tools_enabled"] = True
         harness_cfg = agent_config.get("harness_config", {})
         deploy_tools = harness_cfg.get("deploy_tools", [])
         for tool in deploy_tools:

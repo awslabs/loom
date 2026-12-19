@@ -643,6 +643,7 @@ The `model_id` field is optional on registration and stored as an `AGENT_CONFIG_
 | `mcp_servers` | MCP server configuration (stored in `AGENT_CONFIG_JSON` as `integrations.mcp_servers`) |
 | `a2a_agents` | A2A agent IDs to integrate (from A2A catalog) |
 | `tags` | Build-time tag values (e.g., `{"team": "aws", "owner": "heeki"}`) |
+| `caller_tools_enabled` | Managed agents only (400 for custom agents). Let callers add their own inline functions to a run (issue #97; see invoke). Default false; stored as `caller_tools: {enabled}` in `AGENT_CONFIG_JSON`, returned on `AgentResponse.caller_tools_enabled`, exported as `caller_tools_enabled: true` when on. A redeploy that omits it keeps the stored value |
 | `harness_tools` | Extra harness tools (optional). Only `inline_function` entries (`{name, type, config: {inlineFunction}}`) are accepted; `remote_mcp` and code-interpreter tools are built server-side from bound records |
 | `harness_max_iterations` | Maximum iterations for harness agent loop (optional) |
 | `harness_timeout_seconds` | Timeout in seconds for harness invocations (optional) |
@@ -1064,6 +1065,42 @@ data: {"message": "Invocation failed: ..."}
 - `limit_reached` is sent when a limit ended the run, after the leg's usage. `limit` is `max_iterations`, `timeout_seconds` or `max_output_tokens`. `stop_reason` is the runtime's own (Strands `limit_turns`, `limit_output_tokens` or `cancelled`; the harness's `max_iterations_exceeded`, `timeout_exceeded` or `max_output_tokens_exceeded`; ADK reports the harness names). Loom relays only those two fields.
 - The WebSocket invoke path sends no per-run limits, so the agent's configured ceilings apply.
 
+**Caller-defined tools (issue #97).** A managed agent whose owner set `caller_tools_enabled` accepts `tools` on invoke: up to 16 inline functions, each `{name, description, input_schema}`. The application calling the agent answers these tools itself; the harness doesn't run them. `services/caller_tools.py` holds the rules.
+- **Loom builds each harness `inline_function` itself, so a caller can only add an inline function.** A caller can't supply raw tool types or configs.
+- **Validation.** Names match `[a-zA-Z0-9_-]{1,64}` and must be unique, compared case-insensitively. Descriptions are 1–4,096 characters. `input_schema` must be a JSON Schema object of at most 16 KB, and all tools together at most 64 KB. A breach returns 400.
+- **Reserved names.** A caller's tool can't reuse any name the agent has: its MCP tools, deploy tools, browser or Code Interpreter, the run's `connector_ids`, the harness built-ins (`shell`, `read`, `write`, `edit`, `web_fetch`, …) or `user_confirmation`. Reusing `user_confirmation` would let a caller answer its own approval prompts. Names starting with `<server>_` for any of the agent's MCP, gateway, browser or Code Interpreter tools, or a run connector, are reserved too. The harness exposes a server's tools as `<server>_<tool>`, and a caller's tool with that name would add it to `allowedTools` and re-enable a server tool the agent's list leaves out. A bare MCP tool name in `allowedTools` doesn't match the server's tool (checked live). Loom checks the caller's access to each connector before it reads the names, so a reserved-name error can't confirm the name of a connector in another group.
+- **Errors.** An agent without the opt-in returns 403, and a custom agent returns 400.
+- **Allowed tools.** Caller tools stay allowed when the agent's `allowed_tools` is a restricted list.
+- **Sent tools.** InvokeHarness `tools` replaces the harness's configured tools, so the caller's tools are added on top of the agent's full list.
+- **Stopping for the caller.** When the run stops on inline calls the caller answers, Loom:
+  - emits `tool_call_request` with `{session_id, invocation_id, tool_calls: [{tool_use_id, name, input}]}`, listing every call the harness made in that step, including parallel ones;
+  - ends the stream, with `session_end` carrying `stop_reason: "tool_use"` and `pending_tool_calls`;
+  - stores the calls and the run's settings in `invocation_sessions.pending_tool_calls`.
+
+  Approvals (`user_confirmation`) in the same stop are answered in the stream as before, and their results are kept for the resume.
+- **Which calls count.** Only the run's caller tools go back to the caller. The agent's own inline functions (`user_confirmation` and any an owner adds in `harness_tools`) keep the approval flow, since the chat UI can't answer a `tool_call_request`. A stop is only treated as waiting on one of those two kinds: a built-in tool's message also ends with `stopReason: tool_use`, and the harness runs those itself, so built-in calls in a stop are ignored. Before, the parser kept only the last call of a stop and lost its name.
+- **Resume.** Send `POST /invoke` with `session_id` and `tool_results: [{tool_use_id, content, status}]` instead of `prompt`:
+  - `content` is text, up to 100,000 characters per result and 1,000,000 in all; `status` is `success` or `error`. A resume takes up to 64 results, since one step can call the same tool many times.
+  - Every pending call needs exactly one result, and nothing else is accepted (400).
+  - The resume goes through the same checks as an invoke: group access, session owner, usage limits and token resolution.
+  - It reuses the run's stored settings and tools (`model_id`, `connector_ids`, guardrail, limits, `allowed_tools`, `tools`), so sending any of them is a 400. Stored tools are checked again against the current opt-in and reserved names.
+  - Loom claims the pending calls with a conditional update, so a second resume of the same calls gets 409. If the harness never takes the results, for example because the service errored or the client disconnected before anything streamed, the calls are put back so the caller can retry.
+  - Each resume leg sends the same model override and guardrail (`additionalParams`) as the first leg, as well as the tools, `allowed_tools` and limits, because the harness applies them per call.
+  - A resume can stop for more calls.
+  - Each leg is its own invocation, with prompt text `Tool results: <names>`.
+- **Waiting sessions.** A new `prompt` on a session that's waiting gets 409, because the harness refuses one until the calls are answered. `GET /sessions/{id}` returns `pending_tool_calls`, so a caller that lost the stream can recover. Pending calls don't expire in Loom: the harness keeps them after the runtime session idles out, and still refuses a new prompt, so an expiry would only turn away a resume that would work. A caller that gives up on a run starts a new session. The stored record holds the calls' inputs, the tool definitions and setting IDs, never credentials, and only the session's owner or an admin can read it.
+- **Harness behaviour this relies on** (checked live, December 2026):
+  - Parallel calls arrive as several toolUse blocks before one `tool_use` stop.
+  - One message with every toolResult resumes the run.
+  - A resume without the inline function definitions fails.
+  - A new prompt, or a wrong `toolUseId`, fails and leaves the run waiting.
+  - Every model message starts with `messageStart`, and a built-in tool's message ends with `stopReason: tool_use` before the harness runs it.
+  - An `error` result resumes normally.
+  - A resume that sends `model` works.
+  - Pending calls survive the runtime session's idle timeout: a resume after it works, and a new prompt still fails.
+  - The built-ins a harness offers are `edit`, `read`, `retrieve_context`, `shell`, `subagent`, `todo_write`, `web_fetch` and `write`, all in `BUILTIN_TOOL_NAMES`. A built-in AWS adds later must be added there too.
+  - An inline function named like a built-in doesn't replace it: with that name in `allowedTools`, the harness runs the built-in. This is why built-in names are reserved.
+
 The `tool_use` event is emitted when the agent invokes a tool during streaming. The `name` field contains the tool name as reported by the Strands SDK (may include MCP server prefix in `server___tool` format).
 
 The `has_token` and `token_source` fields in `session_start` indicate whether an OAuth token was used for the invocation.
@@ -1238,8 +1275,8 @@ AgentCore Harness API wrapper for managed agent deployments. `region` is a requi
 - `get_harness(harness_id, region) -> dict` — retrieves current harness state from the control plane.
 - `delete_harness(harness_id, region) -> dict` — deletes a harness.
 - `update_harness(harness_id, execution_role_arn, model_id, system_prompt, tools, allowed_tools, max_iterations, max_tokens, authorizer_config, network_mode, idle_timeout, max_lifetime, region, provider="bedrock", litellm_api_key_arn=None, litellm_api_base=None) -> dict` — updates an existing harness via the `bedrock-agentcore-control` client. Only sends parameters that are explicitly provided (non-None). Uses the same `_build_model_config()` provider dispatch as `create_harness`. Used by the `redeploy-harness` endpoint.
-- `invoke_harness_stream(harness_arn, session_id, prompt, region, model_id, system_prompt, tools, allowed_tools, max_iterations, timeout_seconds, max_tokens, actor_id, access_token, user_access_token, provider="bedrock", litellm_api_key_arn=None, litellm_api_base=None) -> Generator[dict]` — invokes a harness and yields translated events. When `access_token` is provided, configures the `bedrock-agentcore` client with `UNSIGNED` SigV4 and injects `Authorization: Bearer <token>` via a boto3 `before-send` event hook for JWT auth. When `user_access_token` is provided, injects it as `X-Loom-User-Access-Token` header for OBO token exchange flows. Translates Converse API streaming format (`messageStart`, `contentBlockStart`, `contentBlockDelta`, `contentBlockStop`, `messageStop`, `metadata`) into `{"type": "text", "content": str}`, `{"type": "structured", "content": {"tool_use": {"name": str}}}`, and `{"type": "metadata", "content": dict}` events. Accumulates token counts from metadata events.
-- `resume_harness_stream(harness_arn, session_id, tool_result, region, ..., user_access_token) -> Generator[dict]` — re-invokes a harness with a `toolResult` to resume after an inline function call. Supports the same `user_access_token` header injection for OBO flows.
+- `invoke_harness_stream(harness_arn, session_id, prompt, region, model_id, system_prompt, tools, allowed_tools, max_iterations, timeout_seconds, max_tokens, actor_id, access_token, user_access_token, provider="bedrock", litellm_api_key_arn=None, litellm_api_base=None) -> Generator[dict]` — invokes a harness and yields translated events. When `access_token` is provided, configures the `bedrock-agentcore` client with `UNSIGNED` SigV4 and injects `Authorization: Bearer <token>` via a boto3 `before-send` event hook for JWT auth. When `user_access_token` is provided, injects it as `X-Loom-User-Access-Token` header for OBO token exchange flows. Translates Converse API streaming format (`messageStart`, `contentBlockStart`, `contentBlockDelta`, `contentBlockStop`, `messageStop`, `metadata`) into `{"type": "text", "content": str}`, `{"type": "structured", "content": {"tool_use": {"name": str}}}`, and `{"type": "metadata", "content": dict}` events. Accumulates token counts from metadata events. The stream translation (`_translate_stream`, shared with the resume) ends with a `tool_use_stop` chunk when the run waits for inline function results: `calls` lists every toolUse block of the last model message (`tool_use_id`, `tool_name`, `tool_input`), with the first one's fields repeated at the top level.
+- `resume_harness_stream(harness_arn, session_id, results, region, tools, access_token, actor_id, user_access_token, allowed_tools, max_iterations, timeout_seconds, max_tokens, guardrail_ref, model_id, provider, litellm_api_key_arn, litellm_api_base, additional_params) -> Generator[dict]` — resumes a run stopped on inline functions. It sends `model` (with the guardrail in `additionalParams`) when `model_id` is set, as `invoke_harness_stream` does, and the same `user_access_token` header for OBO flows. `results` holds one `{tool_use_id, tool_name, tool_input, content, status}` per pending call; all go in one assistant `toolUse` message and one user `toolResult` message (`text` blocks; the harness rejects `json`). `tools` must include the pending inline functions again.
 - `_build_model_config(provider, model_id, max_tokens=None, litellm_api_key_arn=None, litellm_api_base=None) -> dict` — internal helper selecting the `model` payload shape for `CreateHarness`/`UpdateHarness`/`InvokeHarness` based on `provider`.
 
 
@@ -1942,6 +1979,8 @@ Managed harness agents use an `inline_function` tool (`user_confirmation`) defin
 3. After user decision, the backend calls `resume_harness_stream()` with both the assistant `toolUse` turn and user `toolResult` turn.
 4. Multiple consecutive HITL rounds are supported via a loop.
 
+`tool_use_stop` lists every call in the stopping step (`calls`). Approval calls are decided in the stream. Calls to the run's caller-defined tools go back to the caller (`tool_call_request`, see the invoke section), and all of the step's results go back in one resume. Calls to anything other than an inline function are ignored.
+
 ### 13.5 Approval Policies
 
 Stored in `approval_policies` table. Fields: `name`, `policy_type` (loop_hook/tool_context/mcp_elicitation), `tool_pattern` (glob), `approval_mode` (require_approval/notify_only), `timeout_seconds`, `agent_filter`. CRUD via `/api/settings/approval-policies`.
@@ -1955,6 +1994,7 @@ All approval events are recorded in `approval_logs` table: `request_id`, `sessio
 | Event | Description |
 |-------|-------------|
 | `approval_request` | Agent paused — awaiting user decision. Contains `request_id`, `tool_name`, `tool_input_summary`, `tool_input_size` (bytes, or null for agents that predate size reporting), `tool_input_truncated`, `timeout_seconds`. See §13.1. |
+| `tool_call_request` | Managed agents: the run stopped for inline functions the caller answers (issue #97). Contains `session_id`, `invocation_id`, `tool_calls[]` (`tool_use_id`, `name`, `input`). The stream ends next; resume with `tool_results`. |
 | `approval_resolved` | Decision made. Contains `request_id`, `status` (approved/rejected/timeout), `decided_by`, `reason`. |
 | `elicitation_request` | MCP server requesting structured input. Contains `elicitation_id`, `server_name`, `schema`, `message`. |
 | `guardrail` | Bedrock guardrail intervened (enforce) or detected (monitor). Contains `mode`, `source` (INPUT/OUTPUT/UNKNOWN), `action` (intervened/detected), `guardrail_id`, `guardrail_version`, `policies[]` (`policy`, `type`/`name`, `action` — never matched text). See § 17. |

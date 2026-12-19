@@ -288,6 +288,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const setRunLimit = (key: keyof RunLimitInputs, value: string) => setRunLimitInputs((cur) => ({ ...cur, [key]: value }));
   // Managed agents: allowedTools, comma- or line-separated; blank = every tool.
   const [allowedToolsText, setAllowedToolsText] = useState("");
+  // Managed agents: callers may add their own inline functions (issue #97).
+  const [callerToolsEnabled, setCallerToolsEnabled] = useState(false);
   // Applies a manifest's `run_limits` / `allowed_tools` (export/import and edit prefill).
   const applyRunLimits = (parsed: Record<string, unknown>) => {
     setRunLimitInputs(runLimitInputsFromManifest(parsed));
@@ -296,6 +298,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       ? parsed.allowed_tools.filter((t): t is string => typeof t === "string" && t !== "user_confirmation")
       : [];
     setAllowedToolsText(tools.join(", "));
+    setCallerToolsEnabled(parsed.caller_tools_enabled === true);
   };
 
   // Harness-specific state
@@ -871,6 +874,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     if (runLimitsRequest) result.run_limits = runLimitsRequest;
     if (deploymentType === "managed") {
       if (allowedToolsList) result.allowed_tools = allowedToolsList;
+      if (callerToolsEnabled) result.caller_tools_enabled = true;
       if (harnessMaxTokens) result.max_tokens = parseInt(harnessMaxTokens, 10);
       if (enableHumanConfirmation) {
         result.human_confirmation = true;
@@ -948,6 +952,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
     setPromptCacheTtl("5m");
     setRunLimitInputs(EMPTY_RUN_LIMIT_INPUTS);
     setAllowedToolsText("");
+    setCallerToolsEnabled(false);
     guardrailSelectionTouched.current = false;
     setGuardrailSelection(initialGuardrailSelection(guardrailDefault) ?? "default");
     setGuardrailConfig(emptyGuardrailConfig());
@@ -1002,6 +1007,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         harness_max_iterations: null,
         run_limits: runLimitsRequest ?? null,
         allowed_tools: allowedToolsList,
+        caller_tools_enabled: callerToolsEnabled,
         harness_max_tokens: harnessMaxTokens ? parseInt(harnessMaxTokens, 10) : null,
         code_interpreter_enabled: codeInterpreterEnabled,
         code_interpreter_region: codeInterpreterRegion,
@@ -2131,6 +2137,25 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                     {allowedToolsProblem && <p className="text-[11px] text-destructive">{allowedToolsProblem}</p>}
                   </div>
                 )}
+                {deploymentType === "managed" && (
+                  <div className="flex items-center gap-3 border-t pt-2.5">
+                    <span className="space-y-0.5">
+                      <span className="block text-xs font-medium">Caller-defined tools</span>
+                      <span className="block text-[11px] text-muted-foreground">
+                        Lets the application calling this agent add its own tools to a run and answer them itself. A tool&apos;s description can steer the model, so turn this on only for callers you trust.
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Caller-defined tools"
+                      aria-pressed={callerToolsEnabled}
+                      onClick={() => setCallerToolsEnabled(!callerToolsEnabled)}
+                      className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${callerToolsEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                    >
+                      <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                    </button>
+                  </div>
+                )}
               </section>
 
               <section className="space-y-2">
@@ -2363,7 +2388,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                             timeout_seconds: runLimitsRequest?.timeout_seconds ?? (defaults.run_limits ? defaults.run_limits.timeout_seconds : DEFAULT_TIMEOUT_SECONDS),
                             max_output_tokens: runLimitsRequest?.max_output_tokens ?? defaults.run_limits?.max_output_tokens ?? null,
                           })}
-                          {deploymentType === "managed" && <>{" · "}{allowedToolsList ? `tools ${allowedToolsList.join(", ")}` : "all tools"}</>}
+                          {deploymentType === "managed" && <>{" · "}{allowedToolsList ? `tools ${allowedToolsList.join(", ")}` : "all tools"}{" · "}caller tools {callerToolsEnabled ? "on" : "off"}</>}
                         </div>
                         <button type="button" onClick={() => setStep(3)} className="text-right text-xs text-primary hover:underline">Edit</button>
                       </div>

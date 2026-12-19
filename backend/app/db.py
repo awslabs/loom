@@ -157,6 +157,7 @@ def _migrate_add_columns(eng) -> None:
         ("managed_roles", "role_type", "VARCHAR DEFAULT 'agent'"),
         ("agents", "code_interpreter_id", "VARCHAR"),
         ("agents", "browser_id", "VARCHAR"),
+        ("invocation_sessions", "pending_tool_calls", "TEXT"),
         ("agents", "vpc_subnet_ids", "TEXT"),
         ("agents", "vpc_security_group_ids", "TEXT"),
         ("agents", "vpc_config_id", "INTEGER"),

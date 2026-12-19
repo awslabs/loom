@@ -133,7 +133,7 @@ class TestManagedAgentConfirmation(unittest.TestCase):
                 patch.object(invocations, "get_log_events", return_value=[]):
             events = _parse_sse(asyncio.run(collect()))
         self.assertEqual(len(resumes), 1)
-        return events, json.loads(resumes[0]["tool_result_content"])
+        return events, json.loads(resumes[0]["results"][0]["content"])
 
     def test_whole_input_is_shown(self) -> None:
         tool_input = {"action_summary": "Delete user data", "risk_level": "high", "details": "x" * 1000}

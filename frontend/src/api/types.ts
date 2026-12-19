@@ -1,4 +1,6 @@
 // Agent types
+export type BrowserNetworkMode = "PUBLIC" | "VPC";
+
 export interface AgentResponse {
   id: number;
   arn: string;
@@ -50,6 +52,8 @@ export interface AgentResponse {
   registry_record_id: string | null;
   registry_status: string | null;
   code_interpreter_id?: string | null;
+  browser_id?: string | null;
+  browser_enabled?: boolean;
   code_interpreter_status?: string | null;
   vpc_config_id: number | null;
   status_reason?: string | null;
@@ -286,6 +290,10 @@ export interface AgentHarnessDeployRequest {
   code_interpreter_region: string;
   code_interpreter_network_mode: string;
   code_interpreter_role_id: number | null;
+  /** The AgentCore Browser tool (issue #97). Loom creates the agent's own browser. */
+  browser_enabled?: boolean;
+  /** VPC needs the agent itself deployed into a VPC. */
+  browser_network_mode?: BrowserNetworkMode;
   guardrail?: GuardrailRequest | null;
 }
 
@@ -331,6 +339,10 @@ export interface AgentDeployRequest {
   code_interpreter_region: string;
   code_interpreter_network_mode: string;
   code_interpreter_role_id: number | null;
+  /** The AgentCore Browser tool (issue #97). Loom creates the agent's own browser. */
+  browser_enabled?: boolean;
+  /** VPC needs the agent itself deployed into a VPC. */
+  browser_network_mode?: BrowserNetworkMode;
   tags?: Record<string, string>;
   guardrail?: GuardrailRequest | null;
   prompt_cache?: PromptCacheConfig | null;

@@ -32,6 +32,7 @@ const DEPLOY_IN_PROGRESS = new Set([
   "creating_role",
   "building_artifact",
   "creating_ci_resource",
+  "creating_browser",
   "deploying",
   "updating",
 ]);
@@ -55,6 +56,7 @@ function phaseLabel(agent: AgentResponse): string | null {
     case "creating_role": return "Creating IAM role";
     case "building_artifact": return "Building artifact";
     case "creating_ci_resource": return "Building artifact & creating Code Interpreter";
+    case "creating_browser": return "Creating browser";
     case "deploying": return agent.source === "harness" ? "Creating harness" : "Deploying runtime";
     default: break;
   }

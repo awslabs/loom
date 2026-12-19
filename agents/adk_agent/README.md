@@ -25,6 +25,7 @@ adk_agent/
 │   │   ├── memory.py             # AgentCore Memory plugin (MemoryPlugin)
 │   │   ├── approval.py           # HITL/approval policy translation layer
 │   │   ├── tool_input_display.py # Formats a gated call's input for the reviewer (32 KB limit)
+│   │   ├── browser.py            # AgentCore Browser tools
 │   │   └── code_interpreter.py   # AgentCore Code Interpreter tool wrapper
 │   └── telemetry.py        # OTEL instrumentation (TelemetryPlugin)
 ├── tests/
@@ -102,6 +103,10 @@ A2A agents are wrapped using ADK's native `RemoteA2aAgent` + `AgentTool` (`src/i
 `src/integrations/code_interpreter.py` is a lean, ADK-native wrapper built directly on `bedrock_agentcore.tools.code_interpreter_client.CodeInterpreter`, with no dependency on the Strands SDK. It exposes the same six `code_interpreter_*` tools as `strands_agent` (execute_code, execute_command, write_files, read_files, list_files, remove_files). When a call fails because its session has ended (900 seconds by default), it starts a new session, retries once, and adds a `note` to the result saying earlier variables and files are gone.
 
 The underlying `CodeInterpreter.invoke()` (used by `execute_code`, `execute_command`, `upload_files`, and raw `invoke()` calls) can return a response whose `"stream"` key is a raw `botocore.eventstream.EventStream` rather than a plain dict. ADK serializes tool results via Pydantic and cannot handle that type (`Unable to serialize unknown type: EventStream`). `AgentCoreCodeInterpreterTools._drain_response()` consumes the stream into a plain dict before returning.
+
+### Browser
+
+`src/integrations/browser.py` gives the ADK agent the same five browser tools as `strands_agent` (`browser_navigate`, `browser_get_text`, `browser_click`, `browser_type`, `browser_screenshot`), with the same session code: a session per invocation, stopped by `_run_turn` when the turn ends unless it paused for an approval, no new dependencies, `http(s)` only, page text capped at 20,000 characters. See the Strands agent's README for the details. The ADK-specific part is the result shape: text is returned as `text`, and a screenshot as a `types.Part` under `screenshot`, which ADK moves out of the JSON result and LiteLlm sends to the model as an image. A rule naming `browser` gates all five tools.
 
 ### Human-in-the-Loop / Approval Policies
 

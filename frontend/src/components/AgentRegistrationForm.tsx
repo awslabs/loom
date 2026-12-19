@@ -39,8 +39,9 @@ import {
   preferredMode,
   validateGuardrailChoice,
 } from "@/lib/guardrails";
-import type { GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, PromptCacheTtl, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
+import type { BrowserNetworkMode, GuardrailConfig, GuardrailMode, GuardrailSelection, GuardrailStreamProcessingMode, AgentDeployRequest, AgentHarnessDeployRequest, PromptCacheTtl, ModelOption, Provider, ManagedRole, AuthorizerConfigResponse, TagProfile, McpServer, A2aAgent, MemoryResponse, RegistryRecord, VpcConfig, VpcConfigDetail } from "@/api/types";
 import { groupModels } from "@/lib/models";
+import { parseManifestBrowser } from "@/lib/browser";
 import {
   DEFAULT_MAX_ITERATIONS,
   DEFAULT_TIMEOUT_SECONDS,
@@ -257,6 +258,13 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
   const [codeInterpreterRegion, setCodeInterpreterRegion] = useState("us-east-1");
   const [codeInterpreterNetworkMode, setCodeInterpreterNetworkMode] = useState("SANDBOX");
   const [codeInterpreterRoleId, setCodeInterpreterRoleId] = useState<string>("");
+  const [browserEnabled, setBrowserEnabled] = useState(false);
+  const [browserNetworkMode, setBrowserNetworkMode] = useState<BrowserNetworkMode>("PUBLIC");
+  const applyBrowser = (value: unknown) => {
+    const browser = parseManifestBrowser(value);
+    setBrowserEnabled(browser.enabled);
+    setBrowserNetworkMode(browser.networkMode);
+  };
   const [promptCacheEnabled, setPromptCacheEnabled] = useState(false);
   const [promptCacheTtl, setPromptCacheTtl] = useState<PromptCacheTtl>("5m");
   // Applies a manifest's `prompt_cache` block (export/import and edit prefill).
@@ -460,6 +468,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
+      if (parsed.browser != null) applyBrowser(parsed.browser);
       applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
@@ -752,6 +761,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
           setCodeInterpreterEnabled(!!parsed.code_interpreter);
         }
       }
+      if (parsed.browser != null) applyBrowser(parsed.browser);
       applyRunLimits(parsed);
       if (parsed.max_tokens != null) setHarnessMaxTokens(String(parsed.max_tokens));
       if (parsed.human_confirmation != null) setEnableHumanConfirmation(!!parsed.human_confirmation);
@@ -903,6 +913,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
       }
       result.code_interpreter = ciObj;
     }
+    if (browserEnabled) result.browser = { enabled: true, network_mode: browserNetworkMode };
     const manifestGuardrail = guardrailToManifest(guardrailSelection, guardrailConfig);
     if (manifestGuardrail) result.guardrail = manifestGuardrail;
     return JSON.stringify(result, null, 2);
@@ -996,6 +1007,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         code_interpreter_region: codeInterpreterRegion,
         code_interpreter_network_mode: codeInterpreterNetworkMode,
         code_interpreter_role_id: codeInterpreterRoleId ? parseInt(codeInterpreterRoleId) : null,
+        browser_enabled: browserEnabled,
+        browser_network_mode: browserNetworkMode,
         harness_tools: enableHumanConfirmation ? [{
           name: "user_confirmation",
           type: "inline_function",
@@ -1066,6 +1079,8 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
         code_interpreter_region: codeInterpreterRegion,
         code_interpreter_network_mode: codeInterpreterNetworkMode,
         code_interpreter_role_id: codeInterpreterRoleId ? parseInt(codeInterpreterRoleId) : null,
+        browser_enabled: browserEnabled,
+        browser_network_mode: browserNetworkMode,
         tags: Object.fromEntries(
           Object.entries(tagValues).filter(([, v]) => v.trim() !== "")
         ),
@@ -1146,7 +1161,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 onApply={applyManifestJson}
                 label="View / Paste JSON"
                 onExport={buildManifestJson}
-                placeholder='{"deployment_type": "custom|managed", "name": "...", "system_prompt": "...", "model": "...", "role": "...", "mcp_servers": ["..."], "a2a_agents": ["..."], "memories": ["..."], "code_interpreter": {"enabled": true, "region": "us-east-1", "network_mode": "SANDBOX", "role": "..."}}'
+                placeholder='{"deployment_type": "custom|managed", "name": "...", "system_prompt": "...", "model": "...", "role": "...", "mcp_servers": ["..."], "a2a_agents": ["..."], "memories": ["..."], "code_interpreter": {"enabled": true, "region": "us-east-1", "network_mode": "SANDBOX", "role": "..."}, "browser": {"enabled": true, "network_mode": "PUBLIC"}}'
               />
 
               {/* R2/R3/R4: step rail + current step's fields, or the shared review step (R7). */}
@@ -2005,6 +2020,44 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                 )}
               </section>
 
+              <section className="rounded-md border px-3 py-2.5 space-y-2.5">
+                <div className="flex items-center gap-3">
+                  <span className="space-y-0.5">
+                    <span className="block text-sm font-medium">Browser</span>
+                    <span className="block text-[11.5px] text-muted-foreground">
+                      A remote AgentCore browser the agent can open web pages in. Pages can contain instructions aimed at the agent, so turn this on only for agents that need the web.
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Browser"
+                    aria-pressed={browserEnabled}
+                    onClick={() => setBrowserEnabled(!browserEnabled)}
+                    className={`ml-auto flex h-[17px] w-[30px] shrink-0 items-center rounded-full px-0.5 transition-colors ${browserEnabled ? "justify-end bg-primary" : "justify-start bg-muted"}`}
+                  >
+                    <span className="h-3.5 w-3.5 rounded-full bg-white shadow" />
+                  </button>
+                </div>
+                {browserEnabled && (
+                  <div className="grid grid-cols-3 gap-2 border-t pt-2.5">
+                    <Select value={browserNetworkMode} onValueChange={(v) => setBrowserNetworkMode(v as BrowserNetworkMode)}>
+                      <SelectTrigger className="text-sm"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="PUBLIC">Public internet</SelectItem>
+                        <SelectItem value="VPC" disabled={networkMode !== "VPC"}>
+                          {networkMode === "VPC" ? "Agent's VPC" : "Agent's VPC (deploy the agent in a VPC)"}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <span className="col-span-2 self-center text-[11.5px] text-muted-foreground">
+                      {browserNetworkMode === "VPC"
+                        ? "Reaches what the agent's subnets can reach, including internal endpoints."
+                        : "Reaches the public internet only."}
+                    </span>
+                  </div>
+                )}
+              </section>
+
               {promptCacheAvailable && (
                 <section className="rounded-md border px-3 py-2.5 space-y-2.5">
                   <div className="flex items-center gap-3">
@@ -2295,6 +2348,7 @@ export function AgentRegistrationForm({ mode, onRegister, onDeploy, onDeployHarn
                           {" · "}{selectedSkillIds.length > 0 ? `${selectedSkillIds.length} skill${selectedSkillIds.length === 1 ? "" : "s"}` : "no skills"}
                           {" · "}{totalConnectedTools > 0 ? `${totalConnectedTools} tool${totalConnectedTools === 1 ? "" : "s"}` : "no tools"}
                           {" · "}CI {codeInterpreterEnabled ? "on" : "off"}
+                          {" · "}browser {browserEnabled ? browserNetworkMode.toLowerCase() : "off"}
                           {promptCacheAvailable && <>{" · "}cache {promptCacheRequest ? promptCacheRequest.ttl : "off"}</>}
                           {promptCacheAutomatic && <>{" · "}cache auto</>}
                         </div>

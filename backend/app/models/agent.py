@@ -58,6 +58,8 @@ class Agent(Base):
     allowed_model_ids = Column(Text, nullable=True)  # JSON array of allowed model IDs
     harness_id = Column(String, nullable=True)  # Harness ID for managed agent deployments
     code_interpreter_id = Column(String, nullable=True)
+    # The agent's own AgentCore Browser resource (issue #97).
+    browser_id = Column(String, nullable=True)
     vpc_subnet_ids = Column(Text, nullable=True)      # kept for migration; resolved via vpc_config_id at deploy time
     vpc_security_group_ids = Column(Text, nullable=True)  # kept for migration; resolved via vpc_config_id at deploy time
     vpc_config_id = Column(Integer, ForeignKey("vpc_configs.id"), nullable=True)
@@ -245,6 +247,7 @@ class Agent(Base):
             "allowed_model_ids": self.get_allowed_model_ids(),
             "harness_id": self.harness_id,
             "code_interpreter_id": self.code_interpreter_id,
+            "browser_id": self.browser_id,
             "vpc_config_id": self.vpc_config_id,
             "status_reason": self.status_reason,
             "usage_tracked": self.usage_tracked,

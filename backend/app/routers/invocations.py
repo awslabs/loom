@@ -37,7 +37,7 @@ from app.routers.utils import (
 
 from app.services.agentcore import invoke_agent, invoke_agent_ws
 from app.services.redaction import caller_error_detail, public_error_message
-from app.services.harness import invoke_harness_stream
+from app.services.harness import invoke_harness_stream, with_server_built_tools
 from app.services.run_limits import (
     CONFIRMATION_TOOL,
     RunLimits,
@@ -1261,11 +1261,13 @@ async def invoke_harness_agent_stream(
     # Each MCP server has its own OAuth2 credentials — resolve a
     # client_credentials token per server and inject as a Bearer header.
     invoke_tools: list[dict[str, Any]] | None = None
+    deploy_tools: list[dict[str, Any]] = []
     if config_json_str:
         try:
             parsed_config = _json.loads(config_json_str)
             harness_config = parsed_config.get("harness_config", {})
             configured_tools = harness_config.get("tools", [])
+            deploy_tools = harness_config.get("deploy_tools", [])
             mcp_servers_config = parsed_config.get("integrations", {}).get("mcp_servers", [])
 
             # Build name → auth_type lookup from stored config
@@ -1358,6 +1360,8 @@ async def invoke_harness_agent_stream(
                 existing_headers = existing_remote.get("headers") or {}
                 existing_headers.update(dynamic_headers)
                 existing_remote["headers"] = existing_headers
+
+    invoke_tools = with_server_built_tools(invoke_tools, deploy_tools)
 
     invocation.client_invoke_time = client_invoke_time
     invocation.status = "streaming"

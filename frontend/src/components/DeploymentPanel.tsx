@@ -23,6 +23,7 @@ const DEPLOY_IN_PROGRESS = new Set([
   "creating_role",
   "building_artifact",
   "creating_ci_resource",
+  "creating_browser",
   "deploying",
   "ENDPOINT_CREATING",
 ]);

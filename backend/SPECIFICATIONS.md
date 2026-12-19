@@ -224,7 +224,7 @@ uv pip install ".[postgres]"
 | `available_qualifiers` | TEXT | JSON array of endpoint names (e.g., `["DEFAULT"]`) |
 | `raw_metadata` | TEXT | Full JSON from AgentCore describe API |
 | `source` | TEXT | `register`, `deploy`, or `harness` |
-| `deployment_status` | TEXT | `initializing`, `creating_credentials`, `creating_role`, `building_artifact`, `creating_ci_resource`, `deploying`, `deployed`, `failed`, `removing`, `READY` |
+| `deployment_status` | TEXT | `initializing`, `creating_credentials`, `creating_role`, `building_artifact`, `creating_ci_resource`, `creating_browser`, `deploying`, `deployed`, `failed`, `removing`, `READY` |
 | `execution_role_arn` | TEXT | IAM execution role ARN |
 | `config_hash` | TEXT | Configuration hash |
 | `endpoint_name` | TEXT | Runtime endpoint name |
@@ -237,6 +237,7 @@ uv pip install ".[postgres]"
 | `allowed_model_ids` | TEXT | JSON array of model IDs the agent is allowed to use at invoke time (defaults to `[model_id]`) |
 | `harness_id` | VARCHAR | Harness ID for managed agent deployments (nullable, set when `source="harness"`) |
 | `code_interpreter_id` | TEXT | Custom Code Interpreter resource ID (nullable, set when a custom CI resource is created on deploy) |
+| `browser_id` | VARCHAR | The agent's own AgentCore Browser resource (nullable; set when deployed with `browser_enabled`, issue #97) |
 | `agent_framework` | VARCHAR | Custom-code agent framework: `strands` (default) or `adk`. Only meaningful when `source="deploy"`. |
 | `registered_at` | DATETIME | Timestamp of local registration |
 | `deployed_at` | DATETIME | Deployment timestamp |
@@ -1388,6 +1389,16 @@ Note `get_current_user_token()` has the same no-IdP precondition and returns the
 **WebSocket invoke applies approval policies (1.10.4).** `invoke_agent_websocket` loads the enabled policies with the same `_active_approval_policies` helper as HTTP invoke and `invoke_agent_ws` always sends them. The agents apply them on their WebSocket handlers; since that channel can't relay an approval request and resume, Strands refuses a gated tool for the run (`NON_INTERACTIVE_STATE_KEY`) and ADK surfaces the pause as an error. Agents must be redeployed to pick up the agent half.
 
 **Legacy-row OAuth secrets on a URL move (1.10.4).** The MCP `endpoint_url` and A2A `base_url` clears now run when either `has_oauth2_secret == "true"` or the legacy plaintext `oauth2_client_secret` column is set; pre-migration rows have the latter with the flag NULL, so their secret used to follow the move.
+
+**Browser tool (issue #97).** `browser_enabled` on create or redeploy gives a Custom or Managed Agent the AgentCore Browser. The owner turns it on at deploy time (`agent:write`); callers can't add it per call, and `harness_tools` still rejects any type but `inline_function`, so nobody can attach a browser tool pointing at another browser.
+- **One browser per agent.** `services/browser.py` creates `loom_br_<agent>_<hex8>` (random suffix, never adopted by name), records it in `agents.browser_id`, and writes `integrations.browser = {enabled, identifier, region, network_mode}` into `AGENT_CONFIG_JSON`. Deleting the agent stops the browser's open sessions and deletes it. A redeploy that omits `browser_enabled` keeps the browser; `browser_enabled: false` deletes it; a new `browser_network_mode` replaces it. A browser that can't be created fails the deploy (`deployment_status: creating_browser`, then `failed` with a `status_reason`).
+- **Network.** `browser_network_mode` is `PUBLIC` (default) or `VPC`. A VPC browser runs in the agent's own subnets and security groups (`vpc_config_id`), so it reaches what the agent reaches, internal endpoints included; it needs the agent deployed with `network_mode: VPC` (422 otherwise).
+- **Managed Agents** get an `agentcore_browser` harness tool with the browser's ARN. The harness opens one session per runtime session, reuses it across turns, and starts it with a one-hour timeout. It reports no session id in the stream, and a session stopped from outside stays broken for the rest of the runtime session (every later browser call fails; checked live, December 2026). So the backend doesn't stop harness sessions after an invocation: it stops them when the browser is deleted or replaced, and AgentCore's one-hour timeout bounds the rest. The harness also has a built-in `web_fetch` tool, so the browser toggle alone doesn't keep a managed agent off the web; restrict built-ins with `allowed_tools`.
+- **Invoke-time tools.** InvokeHarness `tools` replaces the harness's configured tools for that call instead of adding to them (checked live, December 2026). Loom sends a list whenever an agent has MCP tools, so `services/harness.with_server_built_tools()` appends the agent's own `agentcore_browser` and `agentcore_code_interpreter` tools from the stored `deploy_tools` to every list it sends, invoke and resume alike. They replace any same-named or same-typed entry, so nothing in the list can stand in for them. Before this, an agent with Code Interpreter and an MCP server lost Code Interpreter at invoke time; the fix applies to agents already deployed, with no redeploy.
+- **Custom Agents** use the browser tools in `agents/*/src/integrations/browser.py`, which stop their session at the end of each invocation (except while a tool approval is pending) and send screenshots to the model as images.
+- **IAM.** The backend task role already allows `bedrock-agentcore:*`. Agent roles need browser session actions, which `shared/iac/role.yaml` grants with `pEnableBrowser=true`, scoped to `browser-custom/loom_br_<agent>_*`; live view isn't granted.
+- **Cost.** Browser session usage isn't in Loom's cost reporting yet, as with Code Interpreter.
+- Export writes `browser: {enabled, network_mode}`, and import reads it.
 
 **Code Interpreter names (1.10.4).** `_new_code_interpreter_name()` gives every interpreter Loom creates a random suffix (`loom_ci_{name}_{hex8}`). The interpreter name used to be derived from the caller-chosen agent name alone, harness deploy reused any existing interpreter with that name, and agent delete fell back to deleting by that name, so a harness could adopt and then delete another group's interpreter. Nothing is looked up by name any more; an agent only touches the interpreter id it recorded when it created it.
 

@@ -22,6 +22,7 @@ from src.config import AgentConfig
 from src.integrations.a2a_client import create_a2a_tools
 from src.integrations.approval import ApprovalPlugin, ApprovalPolicyMatcher, apply_confirmation_to_tools
 from src.integrations.guardrails import GuardrailTraceClient, enforce_applies
+from src.integrations.browser import build_browser_tools
 from src.integrations.code_interpreter import AgentCoreCodeInterpreterTools, build_code_interpreter_tools
 from src.integrations.mcp_client import build_toolsets
 from src.integrations.memory import MemoryPlugin
@@ -204,6 +205,13 @@ async def build_agent(
             "Loaded %d Code Interpreter tool(s) (region=%s)",
             len(ci_function_tools), config.integrations.code_interpreter.region or "default",
         )
+
+    # Browser tools (AgentCore Browser; see integrations/browser.py). The
+    # handler stops their session at the end of each turn.
+    if config.integrations.browser.enabled:
+        browser_function_tools, browser = build_browser_tools(config.integrations.browser)
+        tools.extend(browser_function_tools)
+        logger.info("Loaded %d browser tool(s) (browser=%s)", len(browser_function_tools), browser.identifier)
 
     # Approval predicates — applied per-tool after construction since
     # McpToolset-generated tools' names aren't known until the server is

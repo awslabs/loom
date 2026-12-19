@@ -49,6 +49,7 @@ def _load_policies() -> list[dict[str, Any]]:
 NON_INTERACTIVE_STATE_KEY = "loom_approvals_non_interactive"
 
 _CODE_INTERPRETER = "code_interpreter"
+_BROWSER = "browser"
 
 
 def _match_names(tool_name: str) -> list[str]:
@@ -60,9 +61,12 @@ def _match_names(tool_name: str) -> list[str]:
     ``code_interpreter``, so a rule naming ``code_interpreter`` gates every
     operation and ``code_interpreter_execute_code`` gates just that one. This
     only ever adds names, so it can only make a rule match more calls.
+    The browser tools (``browser_navigate``, ``browser_click``, ...) answer
+    to ``browser`` the same way.
     """
-    if tool_name.startswith(f"{_CODE_INTERPRETER}_"):
-        return [tool_name, _CODE_INTERPRETER]
+    for group in (_CODE_INTERPRETER, _BROWSER):
+        if tool_name.startswith(f"{group}_"):
+            return [tool_name, group]
     return [tool_name]
 
 

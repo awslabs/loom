@@ -158,6 +158,9 @@ def _migrate_add_columns(eng) -> None:
         ("agents", "code_interpreter_id", "VARCHAR"),
         ("agents", "browser_id", "VARCHAR"),
         ("invocation_sessions", "pending_tool_calls", "TEXT"),
+        # Throttle tier (issue #154); NULL for warn and block limits.
+        ("usage_limits", "max_calls", "INTEGER"),
+        ("usage_limits", "per", "VARCHAR"),
         ("agents", "vpc_subnet_ids", "TEXT"),
         ("agents", "vpc_security_group_ids", "TEXT"),
         ("agents", "vpc_config_id", "INTEGER"),

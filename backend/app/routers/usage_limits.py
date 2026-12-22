@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.dependencies.auth import UserInfo, get_current_user, require_scopes
 from app.models.usage_limit import UsageLimit
-from app.services.usage_limits import current_usage, threshold_error
+from app.services.usage_limits import current_usage, threshold_error, throttle_error
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +17,7 @@ router = APIRouter(prefix="/api/settings", tags=["usage-limits"])
 
 VALID_MEASURES = ("tokens", "budget")
 VALID_WINDOWS = ("daily", "weekly", "monthly", "rolling")
-VALID_ENFORCEMENTS = ("warn", "block")
+VALID_ENFORCEMENTS = ("warn", "throttle", "block")
 VALID_SCOPE_TYPES = ("user", "group")
 VALID_TARGET_TYPES = ("all", "model", "family")
 
@@ -32,7 +32,9 @@ class UsageLimitCreateRequest(BaseModel):
     measure: str = Field(..., description="tokens or budget")
     threshold: float
     window: str = Field(default="daily", description="daily, weekly, monthly, or rolling")
-    enforcement: str = Field(default="warn", description="warn or block")
+    enforcement: str = Field(default="warn", description="warn, throttle or block")
+    max_calls: int | None = Field(default=None, description="throttle only: calls allowed per `per` once over the threshold")
+    per: str | None = Field(default=None, description="throttle only: minute or hour")
     enabled: bool = Field(default=True)
 
 
@@ -44,6 +46,8 @@ class UsageLimitUpdateRequest(BaseModel):
     threshold: float | None = None
     window: str | None = None
     enforcement: str | None = None
+    max_calls: int | None = None
+    per: str | None = None
     enabled: bool | None = None
 
 
@@ -62,6 +66,12 @@ def _validate_name(name: str) -> str:
     if len(name) > MAX_NAME_LENGTH:
         raise HTTPException(400, f"name must be at most {MAX_NAME_LENGTH} characters")
     return name
+
+
+def _validate_throttle(enforcement: str, max_calls: int | None, per: str | None) -> None:
+    error = throttle_error(enforcement, max_calls, per)
+    if error:
+        raise HTTPException(400, error)
 
 
 def _validate_threshold(threshold: float) -> None:
@@ -118,6 +128,7 @@ def create_usage_limit(
         raise HTTPException(400, f"window must be one of {VALID_WINDOWS}")
     if request.enforcement not in VALID_ENFORCEMENTS:
         raise HTTPException(400, f"enforcement must be one of {VALID_ENFORCEMENTS}")
+    _validate_throttle(request.enforcement, request.max_calls, request.per)
     _validate_scope(request.scope)
     _validate_target(request.target)
 
@@ -135,6 +146,8 @@ def create_usage_limit(
         threshold=request.threshold,
         window=request.window,
         enforcement=request.enforcement,
+        max_calls=request.max_calls,
+        per=request.per,
         enabled=request.enabled,
     )
     db.add(limit)
@@ -204,6 +217,17 @@ def update_usage_limit(
         if request.enforcement not in VALID_ENFORCEMENTS:
             raise HTTPException(400, f"enforcement must be one of {VALID_ENFORCEMENTS}")
         limit.enforcement = request.enforcement
+    # The throttle fields belong to the enforcement they end up with: a
+    # throttle needs both, and moving to warn or block drops stored ones
+    # (sending them alongside is an error).
+    if limit.enforcement == "throttle":
+        max_calls = request.max_calls if request.max_calls is not None else limit.max_calls
+        per = request.per if request.per is not None else limit.per
+        _validate_throttle("throttle", max_calls, per)
+        limit.max_calls, limit.per = max_calls, per
+    else:
+        _validate_throttle(limit.enforcement, request.max_calls, request.per)
+        limit.max_calls, limit.per = None, None
     if request.enabled is not None:
         limit.enabled = request.enabled
 

@@ -1906,6 +1906,12 @@ async def invoke_agent_endpoint(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=decision.block_message(),
         )
+    if decision.enforcement == "throttle":
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=decision.block_message(),
+            headers={"Retry-After": str(decision.retry_after or 1)},
+        )
 
     # Record client invoke time before session creation
     client_invoke_time = time.time()
@@ -1973,11 +1979,16 @@ async def invoke_agent_endpoint(
         db.commit()
         db.refresh(session)
 
-    # Create invocation record within the session
+    # Create invocation record within the session. The model is recorded now,
+    # not only once the stream starts, so a model- or family-targeted throttle
+    # counts this call while it runs (issue #154).
+    row_model_id = runtime_model_id or agent.get_default_model_id()
     invocation = Invocation(
         session_id=session.session_id,
         invocation_id=str(uuid.uuid4()),
         status="pending",
+        model_id=row_model_id,
+        model_family=get_model_family(row_model_id) if row_model_id else None,
         prompt_text=(
             request_body.prompt if resume_results is None
             else "Tool results: " + ", ".join(r["tool_name"] for r in resume_results)
@@ -2432,6 +2443,17 @@ async def invoke_agent_websocket(
                 # Close rather than wait for another prompt: the limit won't
                 # clear by resending.
                 await websocket.send_json({"type": "error", "content": ws_decision.block_message()})
+                await websocket.close(code=1008)
+                return
+            if ws_decision.throttle_active:
+                # This path records no invocation rows, so its calls can't be
+                # counted against a throttle's rate (issue #154). Refuse while
+                # one applies rather than let it bypass the rate.
+                await websocket.send_json({
+                    "type": "error",
+                    "content": ("A throttling usage limit applies, and WebSocket invocations can't be "
+                                "counted against it. Invoke over HTTP instead."),
+                })
                 await websocket.close(code=1008)
                 return
 

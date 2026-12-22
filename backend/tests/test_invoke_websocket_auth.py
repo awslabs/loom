@@ -248,6 +248,35 @@ class TestInvokeWebsocketRequiresAuth(_WebsocketCase):
         self.assertTrue(len(error_frames) > 0)
         self.assertIn("Usage limit 'WS Block Limit' exceeded", error_frames[0].get("content", ""))
 
+    @patch("app.routers.invocations.authenticate_bearer_token")
+    def test_websocket_refuses_while_a_throttle_applies(self, mock_auth) -> None:
+        """Issue #154: WebSocket calls record no invocation rows, so they can't
+        be counted against a throttle's rate. The socket refuses, even under
+        the rate, rather than let it be bypassed."""
+        import json
+        from app.models.usage_limit import UsageLimit
+        from app.models.session import InvocationSession
+        from app.models.invocation import Invocation
+
+        mock_auth.return_value = _user(["t-user", "g-users-demo"])
+        self.agent.source, self.agent.agent_framework = "deploy", "strands"
+        self.db.add(UsageLimit(
+            name="WS Rate Limit", scope=json.dumps({"type": "user", "username": "u"}),
+            target=json.dumps({"type": "all"}), measure="tokens", threshold=10,
+            enforcement="throttle", max_calls=1000, per="minute",
+        ))
+        self.db.add(InvocationSession(session_id="s_ws_rate", agent_id=self.agent_id, qualifier="DEFAULT",
+                                      user_id="u", status="active"))
+        self.db.add(Invocation(invocation_id="i_ws_rate", session_id="s_ws_rate", input_tokens=50,
+                               usage_source="agent_reported", status="complete"))
+        self.db.commit()
+
+        frame = {"type": "prompt", "prompt": "hi", "token": "valid"}  # nosec B105 - fake test token
+        frames = self._frames_until_close(self.agent_id, frame)
+        self.assertFalse(any(f.get("type") == "session_start" for f in frames))
+        error_frames = [f for f in frames if f.get("type") == "error"]
+        self.assertIn("Invoke over HTTP instead", error_frames[0].get("content", ""))
+
 
 class TestInvokeWebsocketBindsCallerIdentity(_WebsocketCase):
     """The socket must use the caller's identity, not values the client sends.

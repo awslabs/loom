@@ -1285,7 +1285,9 @@ AgentCore Harness API wrapper for managed agent deployments. `region` is a requi
 Core evaluation logic for usage limits, called as a pre-flight check across all agent invoke paths (HTTP invoke, WebSocket invoke, and evaluation runs):
 
 - `check_agent_usage_limits(db, agent, username, groups, runtime_model_id) -> UsageDecision` — the entry point the invoke paths call. Returns an empty decision when the agent doesn't report its usage (`Agent.usage_tracked` is false), since limits don't apply to it; otherwise resolves the model (runtime override, else `agent.get_default_model_id()`) and calls `check_usage_limits()`.
-- `check_usage_limits(db, username, groups, model_id) -> UsageDecision` — finds every enabled `UsageLimit` whose scope (user or group) and target (all/model/family) match the request, and returns the single most-restrictive decision among those actually exceeded. Precedence is block > warn; limits that are enabled but not yet exceeded are ignored. `UsageDecision.block_message()` is the error text every path shows.
+- `check_usage_limits(db, username, groups, model_id) -> UsageDecision` — finds every enabled `UsageLimit` whose scope (user or group) and target (all/model/family) match the request, and returns the single most-restrictive decision among those actually exceeded. Precedence is block > throttle > warn; limits that are enabled but not yet exceeded are ignored. A throttle limit only rejects when the call is over its rate (see §17.2); under it, the call gets a warning. Among several rejecting throttles, the one with the longest wait is reported, with its own rate. `UsageDecision.block_message()` is the error text every path shows, and for a throttle it includes the rate and the wait.
+- `recent_calls(db, limit, now) -> (count, retry_after)` counts a throttle limit's calls in its last minute or hour, and the seconds until one more fits (None when one fits now), at most the window's length.
+- `throttle_error()` validates the throttle fields: `max_calls` a whole number from 1 to 1,000,000 and `per` `minute` or `hour` for `throttle`, and neither for `warn` or `block`.
 - Enforcement is necessarily based on already-completed usage, not the current request's own (not-yet-known) token/cost count — there's no way to meter or interrupt a request mid-stream.
 - `current_usage(db, limit, now=None)` sums the limit's measure live in SQL (`func.sum()`) on every check. Loom writes each invocation's measured tokens and cost when it finishes, so there is no cache and no background job.
 - Only measured usage counts: invocations whose `usage_source` is `estimated` or unset are left out of every sum. `partially_estimated` rows count.
@@ -2261,19 +2263,31 @@ Stored in `usage_limits` table, following the same scope/target JSON pattern as 
 | `measure` | TEXT NOT NULL | `tokens` or `budget` |
 | `threshold` | REAL NOT NULL | Limit value for the chosen measure: finite, greater than 0, at most 10^12 |
 | `window` | TEXT NOT NULL | `daily` / `weekly` / `monthly` (calendar-aligned reset) or `rolling` (trailing 24h) |
-| `enforcement` | TEXT NOT NULL | `warn` / `block` |
+| `enforcement` | TEXT NOT NULL | `warn` / `throttle` / `block` |
+| `max_calls` | INTEGER | Throttle only (issue #154): calls allowed per `per` once over the threshold, 1 to 1,000,000. NULL otherwise. |
+| `per` | TEXT | Throttle only: `minute` or `hour`. NULL otherwise. |
 | `enabled` | BOOLEAN NOT NULL | |
 
-CRUD via `/api/settings/usage-limits`, gated behind `security:read`/`security:write`. Every response includes `current_usage`, the limit's measured usage in its current window, computed when read. Unlike `approval_policies`, scope and target contents are validated server-side (not just that they parse as JSON) — a malformed scope here risks a limit silently applying to the wrong people rather than just matching nothing. Names are trimmed and capped at 128 characters; scope and target values must be non-blank strings. `PUT` returns 400 if `name` differs from the stored name (sending the same name back is fine).
+CRUD via `/api/settings/usage-limits`, gated behind `security:read`/`security:write`. Every response includes `current_usage`, the limit's measured usage in its current window, computed when read. Unlike `approval_policies`, scope and target contents are validated server-side (not just that they parse as JSON) — a malformed scope here risks a limit silently applying to the wrong people rather than just matching nothing. Names are trimmed and capped at 128 characters; scope and target values must be non-blank strings. `PUT` returns 400 if `name` differs from the stored name (sending the same name back is fine). `max_calls` and `per` are required for `throttle` and refused for `warn` and `block`. A `PUT` can change one of them and keep the other, and moving a limit to `warn` or `block` drops both.
 
 ### 17.2 Enforcement Flow
 
 All invoke paths (HTTP invoke, WebSocket invoke at `/{agent_id}/ws`, and test-case evaluation runs) call `check_agent_usage_limits()` as a pre-flight check **before** session creation or dispatch:
 
 1. `block` — raises HTTP `429` (or sends a WebSocket error frame and closes with code 1008; or marks the evaluation run as `ERROR`), leaving no orphaned `InvocationSession` row.
-2. `warn` — proceeds normally; the triggered limit's message is attached to the `session_start` SSE event (standard and harness paths) or the single WebSocket `session_start` frame as `usage_warnings`.
+2. `throttle` (issue #154) — once the threshold is crossed, at most `max_calls` calls per `per` window go through. Loom counts the scope's invocations in the last minute or hour, live, matching scope and target the same way the usage sums do. Every invocation counts, whatever its status or usage source, including ones still running, so a burst of parallel requests can't all pass; each tool-result resume (issue #97) is its own call. Calls to agents that don't report usage count too: they're calls, though those agents are never checked themselves. Over the rate:
+   - HTTP returns `429` with `Retry-After`: the seconds until enough counted calls leave the window. With several throttles over their rate, it's the longest wait.
+   - An evaluation run is marked `ERROR`. Evaluation runs write their session and invocation row before calling the agent and complete it after (`_start_invocation`, `_finish_invocation`), so concurrent runs and later runs of a batch count each other. Before, the row was written only on success, after the call.
+   - No session or invocation row is created.
+   - Under the rate, the call goes ahead with a `usage_warnings` entry giving the rate. It doesn't give the count: for a group limit, that would show each member how much the rest of the group is calling.
+   - The WebSocket path records no invocation rows, so its calls can't be counted. While any throttle limit is past its threshold, it sends an error frame telling the caller to invoke over HTTP and closes with 1008, even under the rate.
+   - The HTTP invoke path records the run's model on the invocation row when the row is created, so a model- or family-targeted throttle counts the call while it runs.
+   - The check and the row insert aren't locked together. Within one worker they run back to back, but requests checked at the same instant in several workers can each pass, so a burst can overshoot the rate by the number of requests checked at once.
+3. `warn` — proceeds normally; the triggered limit's message is attached to the `session_start` SSE event (standard and harness paths) or the single WebSocket `session_start` frame as `usage_warnings`.
 
-Precedence among multiple matching, exceeded limits is most-restrictive-wins: block beats warn.
+Precedence among multiple matching, exceeded limits is most-restrictive-wins: block beats throttle, and throttle beats warn. A throttle under its rate never softens a stricter limit.
+
+Bedrock Gateway (#149, preview) enforces dollar budgets per user, group or IAM role before a request reaches the model, which is the block tier. It doesn't offer a rate cap, so the throttle stays in Loom.
 
 Group-scoped limits snapshot the user's groups (`UserInfo.groups`) onto `InvocationSession.groups` when the session is created, for internal aggregation. To prevent sensitive group exposure, `InvocationSession.groups` is omitted from `to_dict()` and never returned in API responses.
 
@@ -2283,11 +2297,11 @@ Group-scoped limits snapshot the user's groups (`UserInfo.groups`) onto `Invocat
 
 Known limitations:
 - The rule is by agent type. A Loom-deployed agent built before issue #94 doesn't report usage either; its invocations are recorded as estimated and so aren't counted.
-- The WebSocket invoke path doesn't record `Invocation` rows, so usage over WebSocket is checked against limits but never counted toward them.
+- The WebSocket invoke path doesn't record `Invocation` rows, so usage over WebSocket is checked against limits but never counted toward them. For the same reason it refuses calls while a throttle applies.
 
 ### 17.4 Design Considerations & Identity Scope
 
-- **Shared Group Budget:** Group-scoped limits represent a shared collective pool for all users in that group (e.g. departmental or team budget ceiling). When any user in the group consumes usage, it counts toward the group limit, and exceeding the limit triggers the configured action (warn or block) for all members of that group.
+- **Shared Group Budget:** Group-scoped limits represent a shared collective pool for all users in that group (e.g. departmental or team budget ceiling). When any user in the group consumes usage, it counts toward the group limit, and exceeding the limit triggers the configured action (warn, throttle or block) for all members of that group. A group throttle's rate is shared too: every member's calls count toward it.
 - **User Identity Keying:** User-scoped limits match on `username`, which aligns with `InvocationSession.user_id`, session ownership checks, memory partitioning, and audit logging throughout Loom. External federated IdP identity normalization to `sub` is deferred to a platform-wide identity refactoring PR so as not to break session ownership and audit consistency.
 - **No background jobs:** usage is summed live per check. If that ever gets slow, the scalable fix is a per-limit counter updated when an invocation's usage is written, not a poller.
 

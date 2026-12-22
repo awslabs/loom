@@ -16,7 +16,11 @@ class UsageLimit(Base):
     measure = Column(String, nullable=False)  # tokens, budget
     threshold = Column(Float, nullable=False)
     window = Column(String, nullable=False, default="daily")  # daily, weekly, monthly, rolling
-    enforcement = Column(String, nullable=False, default="warn")  # warn, block
+    enforcement = Column(String, nullable=False, default="warn")  # warn, throttle, block
+    # Throttle only (issue #154): once over the threshold, at most max_calls
+    # invocations per `per` window (minute or hour). NULL for warn and block.
+    max_calls = Column(Integer, nullable=True)
+    per = Column(String, nullable=True)
     enabled = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -43,6 +47,8 @@ class UsageLimit(Base):
             "threshold": self.threshold,
             "window": self.window,
             "enforcement": self.enforcement,
+            "max_calls": self.max_calls,
+            "per": self.per,
             "enabled": self.enabled,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,

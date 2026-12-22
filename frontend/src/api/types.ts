@@ -903,7 +903,10 @@ export interface UsageLimit {
   measure: "tokens" | "budget";
   threshold: number;
   window: "daily" | "weekly" | "monthly" | "rolling";
-  enforcement: "warn" | "block";
+  enforcement: "warn" | "throttle" | "block";
+  /** Throttle only (issue #154): calls allowed per `per` once over the threshold. */
+  max_calls: number | null;
+  per: "minute" | "hour" | null;
   enabled: boolean;
   /** Measured usage in the current window, computed when the limit is read. */
   current_usage: number;

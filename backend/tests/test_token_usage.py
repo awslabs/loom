@@ -400,11 +400,21 @@ class TestEvaluationRunUsage(unittest.TestCase):
         from app.routers import evaluations
         collector = UsageCollector()
         collector.add_measured(TokenUsage(1000, 100, 0, 0, 1))
-        db = MagicMock()
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from app.db import Base
+        from app.models.invocation import Invocation
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(bind=engine)
+        db = sessionmaker(bind=engine)()
+        self.addCleanup(db.close)
         with patch.object(evaluations, "find_model_pricing", return_value=PRICING):
             evaluations._record_invocation(db, 1, "s1", "hello", "Hi", "u1", collector, MODEL)
             evaluations._record_invocation(db, 1, "s2", "hello", "Hi", "u1", UsageCollector(), MODEL)
-        measured, unreported = [c.args[0] for c in db.add.call_args_list if hasattr(c.args[0], "invocation_id")]
+        measured = db.query(Invocation).filter_by(session_id="s1").one()
+        unreported = db.query(Invocation).filter_by(session_id="s2").one()
+        self.assertEqual((measured.status, unreported.status), ("complete", "complete"))
         self.assertEqual((measured.input_tokens, measured.output_tokens), (1000, 100))
         self.assertEqual(measured.usage_source, USAGE_SOURCE_AGENT)
         self.assertEqual(measured.estimated_cost, 4.5)

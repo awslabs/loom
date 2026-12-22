@@ -38,7 +38,9 @@ interface LimitFormData {
   measure: "tokens" | "budget";
   threshold: number;
   window: "daily" | "weekly" | "monthly" | "rolling";
-  enforcement: "warn" | "block";
+  enforcement: "warn" | "throttle" | "block";
+  max_calls: number;
+  per: "minute" | "hour";
   enabled: boolean;
 }
 
@@ -52,13 +54,33 @@ const EMPTY_FORM: LimitFormData = {
   threshold: 100000,
   window: "daily",
   enforcement: "warn",
+  max_calls: 10,
+  per: "minute",
   enabled: true,
 };
 
-const ENFORCEMENT_VARIANT: Record<UsageLimit["enforcement"], "destructive" | "neutral"> = {
+const ENFORCEMENT_VARIANT: Record<UsageLimit["enforcement"], "destructive" | "warning" | "neutral"> = {
   block: "destructive",
+  throttle: "warning",
   warn: "neutral",
 };
+
+const MAX_THROTTLE_CALLS = 1_000_000;
+
+/** Why a throttle's call count can't be saved, or null if it can (mirrors the API's check). */
+function maxCallsError(maxCalls: number): string | null {
+  if (!Number.isInteger(maxCalls) || maxCalls < 1 || maxCalls > MAX_THROTTLE_CALLS) {
+    return `Calls must be a whole number from 1 to ${MAX_THROTTLE_CALLS.toLocaleString()}`;
+  }
+  return null;
+}
+
+function enforcementLabel(limit: UsageLimit): string {
+  if (limit.enforcement === "throttle" && limit.max_calls && limit.per) {
+    return `throttle · ${limit.max_calls}/${limit.per}`;
+  }
+  return limit.enforcement;
+}
 
 /** Why the threshold can't be saved, or null if it can (mirrors the API's check). */
 function thresholdError(threshold: number): string | null {
@@ -121,10 +143,14 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
     threshold: form.threshold,
     window: form.window,
     enforcement: form.enforcement,
+    // Sent only for a throttle: the API refuses them on warn and block, and
+    // drops stored ones when a limit moves to either.
+    ...(form.enforcement === "throttle" ? { max_calls: form.max_calls, per: form.per } : {}),
     enabled: form.enabled,
   });
 
-  const formInvalid = !form.name.trim() || !form.scope_value.trim() || thresholdError(form.threshold) !== null;
+  const formInvalid = !form.name.trim() || !form.scope_value.trim() || thresholdError(form.threshold) !== null
+    || (form.enforcement === "throttle" && maxCallsError(form.max_calls) !== null);
 
   const handleCreate = async () => {
     if (formInvalid) return;
@@ -182,6 +208,8 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
       threshold: limit.threshold,
       window: limit.window,
       enforcement: limit.enforcement,
+      max_calls: limit.max_calls ?? EMPTY_FORM.max_calls,
+      per: limit.per ?? EMPTY_FORM.per,
       enabled: limit.enabled,
     });
   };
@@ -361,10 +389,48 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="warn">Warn only</SelectItem>
+                  <SelectItem value="throttle">Throttle</SelectItem>
                   <SelectItem value="block">Block</SelectItem>
                 </SelectContent>
               </Select>
             </div>
+            {form.enforcement === "throttle" && (
+              <>
+                <div className="space-y-1">
+                  <Label className="text-xs">Calls Allowed</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={form.max_calls}
+                    onChange={(e) => setForm({ ...form, max_calls: Number(e.target.value) })}
+                    aria-invalid={maxCallsError(form.max_calls) !== null}
+                  />
+                  {maxCallsError(form.max_calls) && (
+                    <p className="text-[11px] text-destructive">{maxCallsError(form.max_calls)}</p>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs">Per</Label>
+                  <Select
+                    value={form.per}
+                    onValueChange={(v) => setForm({ ...form, per: v as LimitFormData["per"] })}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="minute">Minute</SelectItem>
+                      <SelectItem value="hour">Hour</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <p className="col-span-2 text-[11px] text-muted-foreground">
+                  Once over the threshold, calls past this rate get HTTP 429 with Retry-After. WebSocket
+                  invocations are refused while the throttle applies, since their calls can't be counted.
+                </p>
+              </>
+            )}
             <div className="flex items-end pb-1">
               <label className="flex items-center gap-2 text-sm cursor-pointer">
                 <input
@@ -425,7 +491,7 @@ export function UsageLimitsPanel({ readOnly, onCountChange }: { readOnly?: boole
                     <span className="text-muted-foreground"> · {limit.window}</span>
                   </TableCell>
                   <TableCell>
-                    <StatusPill label={limit.enforcement} variant={ENFORCEMENT_VARIANT[limit.enforcement]} />
+                    <StatusPill label={enforcementLabel(limit)} variant={ENFORCEMENT_VARIANT[limit.enforcement]} />
                   </TableCell>
                   <TableCell className="text-right">
                     <StatusPill label={limit.enabled ? "enabled" : "disabled"} variant={limit.enabled ? "success" : "neutral"} className="ml-auto" />

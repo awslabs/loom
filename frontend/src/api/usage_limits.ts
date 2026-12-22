@@ -17,6 +17,8 @@ export function createUsageLimit(data: {
   threshold: number;
   window?: string;
   enforcement?: string;
+  max_calls?: number;
+  per?: string;
   enabled?: boolean;
 }): Promise<UsageLimit> {
   return apiFetch<UsageLimit>("/api/settings/usage-limits", {
@@ -35,6 +37,8 @@ export function updateUsageLimit(
     threshold: number;
     window: string;
     enforcement: string;
+    max_calls: number;
+    per: string;
     enabled: boolean;
   }>,
 ): Promise<UsageLimit> {

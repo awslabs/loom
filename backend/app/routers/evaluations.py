@@ -620,11 +620,10 @@ def _invoke_text(arn: str, region: str, session_id: str, prompt: str, model_id: 
     return _Invoked(text, None, usage)
 
 
-def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
-                       response: str | None, username: str | None,
-                       usage: UsageCollector | None = None, model_id: str | None = None,
-                       groups: list[str] | None = None) -> None:
-    """Record a test-case invocation as a real session/invocation.
+def _start_invocation(db: Session, agent_id: int, session_id: str, prompt: str, username: str | None,
+                      model_id: str | None = None, groups: list[str] | None = None) -> str:
+    """Record a test-case invocation as a real session/invocation, before the
+    agent is called; returns the invocation id for ``_finish_invocation``.
 
     Test-case runs invoke the agent through the service layer directly rather
     than the main /invoke endpoint, so without this they're invisible to
@@ -633,28 +632,61 @@ def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
     AgentCore (and is what gets scored), but GET /sessions/{id} 404s because
     Loom never persisted it.
 
+    The row is written before the call, as on the HTTP invoke path, so a
+    throttling usage limit counts this run while it's running: concurrent
+    runs (Run all, or several single runs) would otherwise all see the same
+    count and all go through (issue #154).
+    """
+    db.add(InvocationSession(
+        agent_id=agent_id, session_id=session_id, qualifier="DEFAULT",
+        status="pending", created_at=datetime.utcnow(), user_id=username,
+        groups=json.dumps(groups or []),
+    ))
+    invocation_id = str(uuid4())
+    db.add(Invocation(
+        session_id=session_id, invocation_id=invocation_id, status="pending", model_id=model_id,
+        prompt_text=prompt, created_at=datetime.utcnow(),
+        model_family=get_model_family(model_id) if model_id else None,
+    ))
+    db.commit()
+    return invocation_id
+
+
+def _finish_invocation(db: Session, invocation_id: str, response: str | None,
+                       usage: UsageCollector | None = None, error: str | None = None) -> None:
+    """Complete the row ``_start_invocation`` wrote.
+
     Token usage is recorded only when the agent reported it: an estimate
     would cost a CountTokens call per run for a number that misses the
     system prompt, tools and tool loop anyway.
     """
-    db.add(InvocationSession(
-        agent_id=agent_id, session_id=session_id, qualifier="DEFAULT",
-        status="complete", created_at=datetime.utcnow(), user_id=username,
-        groups=json.dumps(groups or []),
-    ))
-    invocation = Invocation(
-        session_id=session_id, invocation_id=str(uuid4()), status="complete", model_id=model_id,
-        prompt_text=prompt, response_text=response, created_at=datetime.utcnow(),
-        model_family=get_model_family(model_id) if model_id else None,
-    )
+    invocation = db.query(Invocation).filter(Invocation.invocation_id == invocation_id).first()
+    if invocation is None:
+        return
+    status = "error" if error is not None else "complete"
+    invocation.status = status
+    invocation.response_text = response
+    if error is not None:
+        invocation.error_message = error
     if usage is not None and usage.measured_legs:
         total = usage.total()
         apply_usage(invocation, UsageResult(
             usage=total, usage_source=usage.source(),
-            estimated_cost=price_usage(total, find_model_pricing(model_id)),
+            estimated_cost=price_usage(total, find_model_pricing(invocation.model_id)),
         ))
-    db.add(invocation)
+    session = db.query(InvocationSession).filter(InvocationSession.session_id == invocation.session_id).first()
+    if session is not None:
+        session.status = status
     db.commit()
+
+
+def _record_invocation(db: Session, agent_id: int, session_id: str, prompt: str,
+                       response: str | None, username: str | None,
+                       usage: UsageCollector | None = None, model_id: str | None = None,
+                       groups: list[str] | None = None) -> None:
+    """Record a finished test-case invocation in one step."""
+    invocation_id = _start_invocation(db, agent_id, session_id, prompt, username, model_id, groups)
+    _finish_invocation(db, invocation_id, response, usage)
 
 
 def _fail_run(db: Session, run: "EvaluationRun", message: str) -> None:
@@ -805,12 +837,19 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             rows = _existing_runs(db, work)
             work = [i for i in work if i.run_id in rows]
             allowed_work = []
+            # Each run's invocation row is written as it's let through, so a
+            # throttle's rate counts it for the runs after it (issue #154).
+            invocation_ids: dict[int, str] = {}
             for item in work:
                 if item.prompt is not None:
                     decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], item.model_id)
-                    if decision.enforcement == "block":
+                    if decision.enforcement in ("block", "throttle"):
                         _fail_run(db, rows[item.run_id], decision.block_message())
                         continue
+                    invocation_ids[item.run_id] = _start_invocation(
+                        db, agent_id, item.session_id, item.prompt, user.username,
+                        item.model_id or default_model, groups=user.groups,
+                    )
                     rows[item.run_id].status = "INVOKING"
                     allowed_work.append(item)
                 else:
@@ -825,13 +864,12 @@ def _execute_batch_runs(items: list[tuple[int, str | None]], agent_id: int,
             for item in work:
                 if item.prompt is not None:
                     response, error, usage = invoked[item.run_id].result()
+                    _finish_invocation(db, invocation_ids[item.run_id], response, usage, error)
                     if item.run_id not in rows:
                         continue
                     if error is not None:
                         _fail_run(db, rows[item.run_id], f"Failed to invoke agent: {error}")
                         continue
-                    _record_invocation(db, agent_id, item.session_id, item.prompt, response, user.username,
-                                       usage, item.model_id or default_model, groups=user.groups)
                 if item.run_id in rows:
                     live.append(item)
 
@@ -958,22 +996,24 @@ def _execute_run(run_id: int, test_case_id: int, agent_id: int, session_id: str,
             if stopped():
                 return
             decision = check_agent_usage_limits(db, agent, user.username, user.groups or [], model_id)
-            if decision.enforcement == "block":
+            if decision.enforcement in ("block", "throttle"):
                 _fail_run(db, run, decision.block_message())
                 return
 
+            # Written before the call so a throttle counts this run (issue #154).
+            invocation_id = _start_invocation(db, agent.id, session_id, prompt, user.username,
+                                              model_id or agent.get_default_model_id(), groups=user.groups)
             run.status = "INVOKING"
             db.commit()
             response, error, usage = _invoke_text(agent.arn, agent.region, session_id, prompt, model_id,
                                                   access_token, agent.get_allowed_model_ids())
+            _finish_invocation(db, invocation_id, response, usage, error)
             if stopped():
                 return
             db.refresh(run)
             if error is not None:
                 _fail_run(db, run, f"Failed to invoke agent: {error}")
                 return
-            _record_invocation(db, agent.id, session_id, prompt, response, user.username,
-                               usage, model_id or agent.get_default_model_id(), groups=user.groups)
 
         if stopped():
             return
